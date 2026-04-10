@@ -12,7 +12,22 @@
 #include <commons/log.h>
 #include <commons/config.h>
 
-int conectar_a_memoria(void);
+
+// estructura para poder usar datos del kernel que fueron leidos por el config como variables globale 
+typedef struct 
+{
+    char* log_level;
+    char* swap_file_path;
+    char* ip_kernel_memory;
+    char* puerto_kernel_memory;
+    int swap_file_size;
+    int block_size;
+}t_config_swap;
+
+extern t_log* logger;
+extern t_config_swap* config_kernel;
+
+int conectar_a_memoria();
 
 // contenido del .h
 
