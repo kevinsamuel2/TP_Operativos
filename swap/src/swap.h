@@ -25,7 +25,7 @@ typedef struct
 }t_config_swap;
 
 extern t_log* logger;
-extern t_config_swap* config_kernel;
+extern t_config_swap* config_swap;
 
 int conectar_a_memoria();
 
