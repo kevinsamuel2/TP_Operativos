@@ -1,5 +1,10 @@
-#include <utils/hello.h>
+#include "hello.h"
 
-void saludar(char* quien) {
-    printf("Hola desde %s!!\n", quien);
+#include <stdio.h>
+
+void saludar(const char *nombre_modulo)
+{
+	if (nombre_modulo != NULL) {
+		printf("Hola desde utils (%s)\n", nombre_modulo);
+	}
 }
