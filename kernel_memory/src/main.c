@@ -61,6 +61,34 @@ int main(int argc, char *argv[])
 
 	log_info(logger, "Kernel Memory escuchando conexiones en el puerto %s", puerto_escucha);
 
+	
+	while(1)
+	{
+		int socket_cliente = tcp_esperar_cliente(socket_servidor);
+		//valida que el socket no llegue vacio
+		if (socket_cliente < 0)
+		{
+			log_error(logger, "Error al aceptar la conexión de un cliente");
+			continue;
+		}
+
+		int operacion;
+		//recibe el handshake
+		int bytes_recibidos = recv(socket_cliente, &operacion, sizeof(int), 0);
+		if (operacion == OP_HANDSHAKE_SWAP)
+		{
+			log_info(logger, "Se conectó Swap a Kernel Memory");
+		}
+		else
+		{
+			log_error(logger, "Se conectó un cliente con handshake desconocido");
+		}
+
+		close(socket_cliente);
+	}
+	
+
+
 	(void)close(socket_servidor);
 	log_destroy(logger);
 	logger = NULL;
