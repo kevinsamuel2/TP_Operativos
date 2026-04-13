@@ -50,9 +50,9 @@ int main(int argc, char* argv[]) {
     //divide el tamaño del swap por la cant de bloques
     if (config_swap->swap_file_size % config_swap->block_size != 0) 
     {
-    fprintf(stderr, "Error: SWAP_FILE_SIZE debe ser múltiplo de BLOCK_SIZE\n");
-    config_destroy(config);
-    return EXIT_FAILURE;
+        fprintf(stderr, "Error: SWAP_FILE_SIZE debe ser múltiplo de BLOCK_SIZE\n");
+        config_destroy(config);
+        return EXIT_FAILURE;
     }
 
       // Conectar a Kernel Memory
@@ -60,10 +60,9 @@ int main(int argc, char* argv[]) {
         log_error(logger, "Error al conectar con Kernel Memory");
         return EXIT_FAILURE;
     }
-    
-    config_destroy(config);
-    return 0;
+
 }
+
 
 
 //conexion de swap (cliente) a kernel memory (servior)
@@ -100,6 +99,18 @@ int conectar_a_memoria(){
 
      // Log de conexión exitosa
     log_info(logger, "## Conectado a Kernel Memory");
+
+    int operacion = OP_HANDSHAKE_SWAP;
+    int resultado = send(socket_memoria, &operacion, sizeof(int), 0);
+
+    if (resultado <= 0) {
+        log_error(logger, "Error enviando handshake a Kernel Memory");
+        close(socket_memoria);
+        return -1;
+    }
+
+    log_info(logger, "Handshake enviado a Kernel Memory: %d", operacion);
+
 
     // Cerrar socket (no se usa más en este checkpoint)
     close(socket_memoria);

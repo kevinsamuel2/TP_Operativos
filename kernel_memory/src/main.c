@@ -5,8 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
+#include <sys/socket.h>
 #include "tcp_server.h"
+#include <utils/handshakes.h>
+
+// PASARLO AL ARCHIVO DE HANDSHAES PARA Q ESTE MAS ORGANIZADO
+#define OP_HANDSHAKE_CPU 1  // Ejemplo de código de operación
+
 
 static t_config *config;
 static t_log *logger;
@@ -30,7 +35,7 @@ int main(int argc, char *argv[])
 		log_level = log_level_from_string(log_level_str);
 	}
 
-	logger = log_create("kernel_memory.log", "KERNEL_MEMORY", false, log_level);
+	logger = log_create("kernel_memory.log", "KERNEL_MEMORY", true, log_level);
 	if (logger == NULL) {
 		fprintf(stderr, "No se pudo crear el logger\n");
 		config_destroy(config);
@@ -75,6 +80,12 @@ int main(int argc, char *argv[])
 		int operacion;
 		//recibe el handshake
 		int bytes_recibidos = recv(socket_cliente, &operacion, sizeof(int), 0);
+		if (bytes_recibidos <= 0)
+		{
+			log_error(logger, "No se pudo recibir el handshake del cliente");
+			close(socket_cliente);
+		continue;
+		}
 		if (operacion == OP_HANDSHAKE_SWAP)
 		{
 			log_info(logger, "Se conectó Swap a Kernel Memory");
