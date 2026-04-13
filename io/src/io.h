@@ -5,11 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <arpa/inet.h>
-#include <sys/socket.h>
 
 #include <commons/log.h>
 #include <commons/config.h>
+#include "../../utils/tcp_client/tcp_client.h"
 
 #define OP_HANDSHAKE_IO 3
 

@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200112L //Para que funcione todo lo de adrrinfo
 #include "tcp_server.h"
 
 #include <errno.h>

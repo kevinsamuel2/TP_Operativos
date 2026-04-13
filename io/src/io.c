@@ -74,8 +74,6 @@ int cargar_configuracion(const char* config_path) {
     config_destroy(config);
 
     return 0;
-
-    return 0;
 }
 
 int inicializar_logger(void) {
@@ -88,18 +86,8 @@ int inicializar_logger(void) {
 }
 
 int conectar_a_kernel(void) {
-    socket_kernel = socket(AF_INET, SOCK_STREAM, 0);
+    socket_kernel = crear_conexion(config_io->ip_kernel, config_io->puerto_kernel);
     if (socket_kernel == -1) {
-        return -1;
-    }
-
-    struct sockaddr_in direccion_kernel;
-    direccion_kernel.sin_family = AF_INET;
-    direccion_kernel.sin_port = htons(atoi(config_io->puerto_kernel));
-    inet_pton(AF_INET, config_io->ip_kernel, &direccion_kernel.sin_addr);
-
-    if (connect(socket_kernel, (struct sockaddr*)&direccion_kernel, sizeof(direccion_kernel)) == -1) {
-        close(socket_kernel);
         return -1;
     }
 
