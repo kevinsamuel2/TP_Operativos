@@ -1,165 +1,166 @@
 #include "kernel-scheduler.h"
+#include "../../utils/tcp_client/tcp_client.h"
+#include "../../utils/tcp_server/tcp_server.h"
 
 // Variables globales
-t_log* logger;
-t_config_kernel* config_kernel;
+static t_log* logger;
+static t_config_kernel* config_kernel;
+static int socket_kernel_memory = -1;
 
-// Función principal
+static int cargar_configuracion(char* config_path);
+static void inicializar_logger(void);
+static int conectar_a_memoria(void);
+static void iniciar_servidor(void);
+static void* manejar_cliente(void* arg);
+static void liberar_recursos(void);
+
 int main(int argc, char* argv[]) {
-    // Validar argumentos
     if (argc != 3) {
         fprintf(stderr, "Uso: %s [Archivo Config] [Path Proceso Inicial]\n", argv[0]);
         return EXIT_FAILURE;
     }
 
     char* config_path = argv[1];
-    char* proceso_inicial_path = argv[2];  // No usado en este checkpoint
+    (void)argv[2]; // Path del proceso inicial no usado en Checkpoint 1
 
-    // Cargar configuración
-    t_config* config = config_create(config_path);
-    if (config == NULL) {
+    if (cargar_configuracion(config_path) != 0) {
         fprintf(stderr, "Error al cargar el archivo de configuración: %s\n", config_path);
         return EXIT_FAILURE;
     }
 
-    config_kernel = malloc(sizeof(t_config_kernel));
-    config_kernel->log_level = strdup(config_get_string_value(config, "LOG_LEVEL"));
-    config_kernel->planification_algorithm = strdup(config_get_string_value(config, "PLANIFICATION_ALGORITHM"));
-    config_kernel->queues_algorithms = strdup(config_get_string_value(config, "QUEUES_ALGORITHMS"));
-    config_kernel->rr_quantum = config_get_int_value(config, "RR_QUANTUM");
-    config_kernel->queue_preemption = strdup(config_get_string_value(config, "QUEUE_PREEMPTION"));
-    config_kernel->suspension_timeout = config_get_int_value(config, "SUSPENSION_TIMEOUT");
-    config_kernel->ip_memoria = strdup(config_get_string_value(config, "IP_MEMORIA"));
-    config_kernel->puerto_memoria = strdup(config_get_string_value(config, "PUERTO_MEMORIA"));
-    config_kernel->puerto_escucha = strdup(config_get_string_value(config, "PUERTO_ESCUCHA"));
+    inicializar_logger();
 
-    // Inicializar logger
-    logger = log_create("kernel_scheduler.log", "KERNEL_SCHEDULER", true, log_level_from_string(config_kernel->log_level));
-
-    // Conectar a Kernel Memory
     if (conectar_a_memoria() != 0) {
         log_error(logger, "Error al conectar con Kernel Memory");
+        liberar_recursos();
         return EXIT_FAILURE;
     }
 
-    // Iniciar servidor para escuchar conexiones de CPU e IO
     iniciar_servidor();
 
-    // Liberar recursos (nunca se llega aquí en este esqueleto)
-    config_destroy(config);
-    free(config_kernel->log_level);
-    free(config_kernel->planification_algorithm);
-    free(config_kernel->queues_algorithms);
-    free(config_kernel->queue_preemption);
-    free(config_kernel->ip_memoria);
-    free(config_kernel->puerto_memoria);
-    free(config_kernel->puerto_escucha);
-    free(config_kernel);
-    log_destroy(logger);
-
+    liberar_recursos();
     return EXIT_SUCCESS;
 }
 
-// Función para conectar como cliente a Kernel Memory
-int conectar_a_memoria() {
-    // Crear socket
-    int socket_memoria = socket(AF_INET, SOCK_STREAM, 0);
-    if (socket_memoria == -1) {
+static int cargar_configuracion(char* config_path) {
+    t_config* config = config_create(config_path);
+    if (config == NULL) {
         return -1;
     }
 
-    // Configurar dirección
-    struct sockaddr_in direccion_memoria;
-    direccion_memoria.sin_family = AF_INET;
-    direccion_memoria.sin_port = htons(atoi(config_kernel->puerto_memoria));
-    inet_pton(AF_INET, config_kernel->ip_memoria, &direccion_memoria.sin_addr);
-
-    // Conectar
-    if (connect(socket_memoria, (struct sockaddr*)&direccion_memoria, sizeof(direccion_memoria)) == -1) {
-        close(socket_memoria);
+    config_kernel = malloc(sizeof(t_config_kernel));
+    if (config_kernel == NULL) {
+        config_destroy(config);
         return -1;
     }
 
-    // Log de conexión exitosa
-    log_info(logger, "## Conectado a Kernel Memory");
+    const char* log_level = config_get_string_value(config, "LOG_LEVEL");
+    const char* ip_memoria = config_get_string_value(config, "IP_MEMORIA");
+    const char* puerto_memoria = config_get_string_value(config, "PUERTO_MEMORIA");
+    const char* puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
 
-    // Cerrar socket (por ahora, ya que no se usa más en este checkpoint)
-    close(socket_memoria);
+    if (log_level == NULL || ip_memoria == NULL || puerto_memoria == NULL || puerto_escucha == NULL) {
+        config_destroy(config);
+        free(config_kernel);
+        return -1;
+    }
 
+    config_kernel->log_level = strdup(log_level);
+    config_kernel->ip_memoria = strdup(ip_memoria);
+    config_kernel->puerto_memoria = strdup(puerto_memoria);
+    config_kernel->puerto_escucha = strdup(puerto_escucha);
+
+    config_destroy(config);
     return 0;
 }
 
-// Función para iniciar el servidor multihilo
-void iniciar_servidor() {
-    // Crear socket servidor
-    int socket_servidor = socket(AF_INET, SOCK_STREAM, 0);
-    if (socket_servidor == -1) {
-        log_error(logger, "Error al crear socket servidor");
+static void inicializar_logger(void) {
+    logger = log_create("kernel_scheduler.log", "KERNEL_SCHEDULER", true,
+                        log_level_from_string(config_kernel->log_level));
+}
+
+static int conectar_a_memoria(void) {
+    socket_kernel_memory = crear_conexion(config_kernel->ip_memoria, config_kernel->puerto_memoria);
+    if (socket_kernel_memory < 0) {
+        return -1;
+    }
+
+    log_info(logger, "## Conectado a Kernel Memory");
+    return 0;
+}
+
+static void iniciar_servidor(void) {
+    int socket_servidor = tcp_iniciar_servidor(config_kernel->puerto_escucha);
+    if (socket_servidor < 0) {
+        log_error(logger, "No se pudo iniciar el servidor de Kernel Scheduler");
+        liberar_recursos();
         exit(EXIT_FAILURE);
     }
 
-    // Configurar dirección
-    struct sockaddr_in direccion_servidor;
-    direccion_servidor.sin_family = AF_INET;
-    direccion_servidor.sin_port = htons(atoi(config_kernel->puerto_escucha));
-    direccion_servidor.sin_addr.s_addr = INADDR_ANY;
+    log_info(logger, "Servidor de Kernel Scheduler escuchando en puerto %s", config_kernel->puerto_escucha);
 
-    // Bind
-    if (bind(socket_servidor, (struct sockaddr*)&direccion_servidor, sizeof(direccion_servidor)) == -1) {
-        log_error(logger, "Error en bind");
-        close(socket_servidor);
-        exit(EXIT_FAILURE);
-    }
-
-    // Listen
-    if (listen(socket_servidor, SOMAXCONN) == -1) {
-        log_error(logger, "Error en listen");
-        close(socket_servidor);
-        exit(EXIT_FAILURE);
-    }
-
-    log_info(logger, "Servidor iniciado, esperando conexiones...");
-
-    // Bucle infinito para aceptar conexiones
     while (1) {
-        struct sockaddr_in direccion_cliente;
-        socklen_t tam_direccion = sizeof(direccion_cliente);
-
-        int socket_cliente = accept(socket_servidor, (struct sockaddr*)&direccion_cliente, &tam_direccion);
-        if (socket_cliente == -1) {
-            log_error(logger, "Error en accept");
+        int socket_cliente = tcp_esperar_cliente(socket_servidor);
+        if (socket_cliente < 0) {
+            log_error(logger, "Error al aceptar conexión entrante");
             continue;
         }
 
-        // Crear hilo para manejar el cliente
+        int* cliente_socket = malloc(sizeof(int));
+        if (cliente_socket == NULL) {
+            close(socket_cliente);
+            continue;
+        }
+
+        *cliente_socket = socket_cliente;
         pthread_t hilo_cliente;
-        int* socket_ptr = malloc(sizeof(int));
-        *socket_ptr = socket_cliente;
-        pthread_create(&hilo_cliente, NULL, manejar_cliente, socket_ptr);
-        pthread_detach(hilo_cliente);  // Hilo independiente
+        if (pthread_create(&hilo_cliente, NULL, manejar_cliente, cliente_socket) != 0) {
+            log_error(logger, "Error al crear hilo para cliente");
+            close(socket_cliente);
+            free(cliente_socket);
+            continue;
+        }
+        pthread_detach(hilo_cliente);
     }
 
     close(socket_servidor);
 }
 
-// Función para manejar un cliente (CPU o IO) en un hilo separado
-void* manejar_cliente(void* arg) {
+static void* manejar_cliente(void* arg) {
     int socket_cliente = *(int*)arg;
     free(arg);
 
-    // Esbozo: Recibir handshake
-    // Asumir que el cliente envía OP_HANDSHAKE_CPU seguido de ID
     int operacion;
-    recv(socket_cliente, &operacion, sizeof(int), 0);
-
-    if (operacion == OP_HANDSHAKE_CPU) {
+    ssize_t bytes_recibidos = recv(socket_cliente, &operacion, sizeof(operacion), 0);
+    if (bytes_recibidos == sizeof(operacion) && operacion == OP_HANDSHAKE_CPU) {
         int id_cpu;
-        recv(socket_cliente, &id_cpu, sizeof(int), 0);
-        log_info(logger, "## CPU %d Conectada", id_cpu);
+        bytes_recibidos = recv(socket_cliente, &id_cpu, sizeof(id_cpu), 0);
+        if (bytes_recibidos == sizeof(id_cpu)) {
+            log_info(logger, "## CPU %d Conectada", id_cpu);
+        }
     }
 
-    // Cerrar socket (esbozo, en implementación real se manejaría la comunicación continua)
     close(socket_cliente);
-
     return NULL;
+}
+
+static void liberar_recursos(void) {
+    if (socket_kernel_memory >= 0) {
+        close(socket_kernel_memory);
+        socket_kernel_memory = -1;
+    }
+
+    if (logger != NULL) {
+        log_destroy(logger);
+        logger = NULL;
+    }
+
+    if (config_kernel != NULL) {
+        free(config_kernel->log_level);
+        free(config_kernel->ip_memoria);
+        free(config_kernel->puerto_memoria);
+        free(config_kernel->puerto_escucha);
+        free(config_kernel);
+        config_kernel = NULL;
+    }
 }
