@@ -6,13 +6,28 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
 #include <commons/log.h>
 #include <commons/config.h>
 
-// Variable global para futuro logger
-extern t_log* logger;
+#include <utils/handshakes.h>
 
-// Stubs de conexiones para seguir implementando después
+typedef struct
+{
+    char* log_level;
+    char* ip_kernel_scheduler;
+    char* puerto_kernel_scheduler;
+    char* ip_kernel_memory;
+    char* puerto_kernel_memory;
+    char* id_cpu;
+} t_config_cpu;
+
+extern t_log* logger;
+extern t_config_cpu* config_cpu;
+
 int conectar_a_kernel_scheduler(void);
 int conectar_a_kernel_memory(void);
 
