@@ -13,33 +13,39 @@ static int conectar_a_memoria(void);
 static void iniciar_servidor(void);
 static void* manejar_cliente(void* arg);
 static void liberar_recursos(void);
+static void validar_argumentos(int argc, char* argv[]);
+static void inicializar_sistema(char* config_path);
+static void conectar_e_iniciar_servidor(void);
 
 int main(int argc, char* argv[]) {
+    validar_argumentos(argc, argv);
+    inicializar_sistema(argv[1]);
+    conectar_e_iniciar_servidor();
+    return EXIT_SUCCESS;
+}
+
+static void validar_argumentos(int argc, char* argv[]) {
     if (argc != 3) {
         fprintf(stderr, "Uso: %s [Archivo Config] [Path Proceso Inicial]\n", argv[0]);
-        return EXIT_FAILURE;
+        exit(EXIT_FAILURE);
     }
+}
 
-    char* config_path = argv[1];
-    (void)argv[2]; // Path del proceso inicial no usado en Checkpoint 1
-
+static void inicializar_sistema(char* config_path) {
     if (cargar_configuracion(config_path) != 0) {
         fprintf(stderr, "Error al cargar el archivo de configuración: %s\n", config_path);
-        return EXIT_FAILURE;
+        exit(EXIT_FAILURE);
     }
-
     inicializar_logger();
+}
 
+static void conectar_e_iniciar_servidor(void) {
     if (conectar_a_memoria() != 0) {
         log_error(logger, "Error al conectar con Kernel Memory");
         liberar_recursos();
-        return EXIT_FAILURE;
+        exit(EXIT_FAILURE);
     }
-
     iniciar_servidor();
-
-    liberar_recursos();
-    return EXIT_SUCCESS;
 }
 
 static int cargar_configuracion(char* config_path) {
