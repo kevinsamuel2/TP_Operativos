@@ -1,4 +1,7 @@
-#include "../tcp_client/tcp_client.h"
+#define _POSIX_C_SOURCE 200112L //Para que no tire error getadrrinfo
+
+
+#include "tcp_client.h"
 
 #include <netdb.h>
 #include <string.h>

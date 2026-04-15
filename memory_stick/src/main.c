@@ -15,8 +15,8 @@
 #include <unistd.h>
 
 #include "memory_stick.h"
-#include "../../utils/tcp_client/tcp_client.h"
-#include "../../utils/tcp_server/tcp_server.h"
+#include "../../utils/src/utils/tcp_client.h"
+#include "../../utils/src/utils/tcp_server.h"
 
 t_config *config = NULL;
 t_log *logger = NULL;
