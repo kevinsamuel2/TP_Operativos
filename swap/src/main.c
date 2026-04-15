@@ -46,8 +46,7 @@ int main(int argc, char* argv[]) {
     logger = log_create("swap.log", "SWAP", true, log_level_from_string(config_swap->log_level));
 
    
-    //validacion de que la divicion de bloques de resto 0 si no da 0 esta mal armado el config 
-    //divide el tamaño del swap por la cant de bloques
+    // Validar que el tamaño total del swap sea múltiplo del tamaño de bloque
     if (config_swap->swap_file_size % config_swap->block_size != 0) 
     {
         fprintf(stderr, "Error: SWAP_FILE_SIZE debe ser múltiplo de BLOCK_SIZE\n");
@@ -60,6 +59,8 @@ int main(int argc, char* argv[]) {
         log_error(logger, "Error al conectar con Kernel Memory");
         return EXIT_FAILURE;
     }
+
+    return EXIT_SUCCESS;
 
 }
 
@@ -103,7 +104,8 @@ int conectar_a_memoria(){
     int operacion = OP_HANDSHAKE_SWAP;
     int resultado = send(socket_memoria, &operacion, sizeof(int), 0);
 
-    if (resultado <= 0) {
+    if (resultado <= 0) 
+    {
         log_error(logger, "Error enviando handshake a Kernel Memory");
         close(socket_memoria);
         return -1;
