@@ -1,4 +1,6 @@
 #include "cpu.h"
+#include "../../utils/src/utils/handshakes.h"
+#include "../../utils/src/utils/hello.h"
 
 // Variables globales
 t_log* logger;

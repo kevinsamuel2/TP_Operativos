@@ -6,12 +6,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
-#include "tcp_server.h"
+#include "../../utils/src/utils/hello.h"
 #include <utils/handshakes.h>
-
-// PASARLO AL ARCHIVO DE HANDSHAES PARA Q ESTE MAS ORGANIZADO
-#define OP_HANDSHAKE_CPU 1  // Ejemplo de código de operación
-
 
 static t_config *config;
 static t_log *logger;
@@ -78,7 +74,6 @@ int main(int argc, char *argv[])
 		}
 
 		int operacion;
-		//recibe el handshake
 		int bytes_recibidos = recv(socket_cliente, &operacion, sizeof(int), 0);
 		if (bytes_recibidos <= 0)
 		{
@@ -86,13 +81,19 @@ int main(int argc, char *argv[])
 			close(socket_cliente);
 		continue;
 		}
-		if (operacion == OP_HANDSHAKE_SWAP)
-		{
+		switch (operacion) {
+		case OP_HANDSHAKE_CPU:
+			log_info(logger, "Se conectó CPU a Kernel Memory");
+			break;
+		case OP_HANDSHAKE_SWAP:
 			log_info(logger, "Se conectó Swap a Kernel Memory");
-		}
-		else
-		{
-			log_error(logger, "Se conectó un cliente con handshake desconocido");
+			break;
+		case OP_HANDSHAKE_SCHEDULER:
+			log_info(logger, "Se conectó Kernel Scheduler a Kernel Memory");
+			break;
+		default:
+			log_error(logger, "Handshake desconocido (operación %d)", operacion);
+			break;
 		}
 
 		close(socket_cliente);

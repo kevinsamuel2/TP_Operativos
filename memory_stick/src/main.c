@@ -15,8 +15,8 @@
 #include <unistd.h>
 
 #include "memory_stick.h"
-#include "../../utils/src/utils/tcp_client.h"
-#include "../../utils/src/utils/tcp_server.h"
+#include "../../utils/src/utils/hello.h"
+#include "../../utils/src/utils/handshakes.h"
 
 t_config *config = NULL;
 t_log *logger = NULL;
@@ -105,44 +105,6 @@ void reservar_memoria(const char *tamanio_str)
     if (memoria_principal == NULL) {
         report_error("[STICK] Error al reservar memoria");
     }
-}
-
-int crear_conexion(const char *ip, const char *puerto)
-{
-    if (ip == NULL || puerto == NULL) {
-        return -1;
-    }
-
-    struct addrinfo hints;
-    struct addrinfo *result = NULL;
-    int socket_cliente = -1;
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-
-    int rc = getaddrinfo(ip, puerto, &hints, &result);
-    if (rc != 0 || result == NULL) {
-        return -1;
-    }
-
-    for (struct addrinfo *rp = result; rp != NULL; rp = rp->ai_next) {
-        socket_cliente = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (socket_cliente == -1) {
-            continue;
-        }
-
-        if (connect(socket_cliente, rp->ai_addr, rp->ai_addrlen) == 0) {
-            break;
-        }
-
-        close(socket_cliente);
-        socket_cliente = -1;
-    }
-
-    freeaddrinfo(result);
-    return socket_cliente;
 }
 
 void conectar_a_kernel_memory(void)

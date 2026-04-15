@@ -1,6 +1,7 @@
+#include <stdint.h>
 #include "kernel-scheduler.h"
-#include "../../utils/src/utils/tcp_client.h"
-#include "../../utils/src/utils/tcp_server.h"
+#include "../../utils/src/utils/hello.h"
+#include "../../utils/src/utils/handshakes.h"
 
 // Variables globales
 static t_log* logger;
@@ -90,7 +91,13 @@ static int conectar_a_memoria(void) {
     if (socket_kernel_memory < 0) {
         return -1;
     }
-
+    int operacion = OP_HANDSHAKE_SCHEDULER;
+    ssize_t enviados = send(socket_kernel_memory, &operacion, sizeof(operacion), 0);
+    if (enviados != sizeof(operacion)) {
+        close(socket_kernel_memory);
+        socket_kernel_memory = -1;
+        return -1;
+    }
     log_info(logger, "## Conectado a Kernel Memory");
     return 0;
 }
@@ -138,11 +145,32 @@ static void* manejar_cliente(void* arg) {
 
     int operacion;
     ssize_t bytes_recibidos = recv(socket_cliente, &operacion, sizeof(operacion), 0);
-    if (bytes_recibidos == sizeof(operacion) && operacion == OP_HANDSHAKE_CPU) {
-        int id_cpu;
-        bytes_recibidos = recv(socket_cliente, &id_cpu, sizeof(id_cpu), 0);
-        if (bytes_recibidos == sizeof(id_cpu)) {
-            log_info(logger, "## CPU %d Conectada", id_cpu);
+    if (bytes_recibidos == sizeof(operacion)) {
+        if (operacion == OP_HANDSHAKE_CPU) {
+            int id_cpu;
+            bytes_recibidos = recv(socket_cliente, &id_cpu, sizeof(id_cpu), 0);
+            if (bytes_recibidos == sizeof(id_cpu)) {
+                log_info(logger, "## CPU %d Conectada", id_cpu);
+            }
+        } else if (operacion == OP_HANDSHAKE_IO) {
+            int32_t longitud_tipo;
+            bytes_recibidos = recv(socket_cliente, &longitud_tipo, sizeof(longitud_tipo), 0);
+            if (bytes_recibidos == sizeof(longitud_tipo) && longitud_tipo > 0) {
+                char* tipo_io = malloc(longitud_tipo + 1);
+                if (tipo_io != NULL) {
+                    if (recv(socket_cliente, tipo_io, longitud_tipo, 0) == longitud_tipo) {
+                        tipo_io[longitud_tipo] = '\0';
+                        log_info(logger, "## IO conectada (tipo=%s)", tipo_io);
+                    } else {
+                        log_error(logger, "Error al recibir tipo de IO");
+                    }
+                    free(tipo_io);
+                } else {
+                    log_error(logger, "Error al reservar memoria para tipo IO");
+                }
+            } else {
+                log_error(logger, "Handshake IO invalido");
+            }
         }
     }
 

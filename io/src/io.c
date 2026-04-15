@@ -1,7 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "io.h"
-#include "../../utils/tcp_client/tcp_client.h"
+#include "../../utils/src/utils/hello.h"
+#include "../../utils/src/utils/handshakes.h"
 #include <sys/socket.h>
 
 // Variables globales

@@ -3,6 +3,9 @@
 
 #define OP_HANDSHAKE_CPU 1
 #define OP_HANDSHAKE_SWAP 2
+#define OP_HANDSHAKE_SCHEDULER 3
+#define OP_HANDSHAKE_IO 4
+
 
 
 #endif
