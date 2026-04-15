@@ -11,7 +11,7 @@
 #include <pthread.h>
 #include <commons/log.h>
 #include <commons/config.h>
-
+#include <utils/handshakes.h>
 
 // estructura para poder usar datos del kernel que fueron leidos por el config como variables globale 
 typedef struct 
@@ -25,7 +25,7 @@ typedef struct
 }t_config_swap;
 
 extern t_log* logger;
-extern t_config_swap* config_kernel;
+extern t_config_swap* config_swap;
 
 int conectar_a_memoria();
 
