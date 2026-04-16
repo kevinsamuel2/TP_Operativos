@@ -91,6 +91,9 @@ int main(int argc, char *argv[])
 		case OP_HANDSHAKE_SCHEDULER:
 			log_info(logger, "Se conectó Kernel Scheduler a Kernel Memory");
 			break;
+		case OP_HANDSHAKE_STICK:
+			log_info(logger, "Se conectó Memory Stick a Kernel Memory");
+			break;
 		default:
 			log_error(logger, "Handshake desconocido (operación %d)", operacion);
 			break;

@@ -18,7 +18,7 @@ void validar_argumentos(int argc, char *argv[]);
 void cargar_config(const char *config_path);
 void inicializar_logger(void);
 void reservar_memoria(const char *tamanio_str);
-void conectar_a_kernel_memory(void);
+int conectar_a_kernel_memory(void);
 void iniciar_servidor_cpu(void);
 void *atender_cpu(void *arg);
 void liberar_recursos(void);

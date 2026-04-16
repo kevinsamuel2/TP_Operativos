@@ -83,7 +83,7 @@ void inicializar_logger(void)
         log_level = log_level_from_string(log_level_str);
     }
 
-    logger = log_create("memory_stick.log", "MEMORY_STICK", false, log_level);
+    logger = log_create("memory_stick.log", "MEMORY_STICK", true, log_level);
     if (logger == NULL) {
         fprintf(stderr, "[STICK] No se pudo crear el logger\n");
         config_destroy(config);
@@ -107,14 +107,23 @@ void reservar_memoria(const char *tamanio_str)
     }
 }
 
-void conectar_a_kernel_memory(void)
+int conectar_a_kernel_memory(void)
 {
     socket_kernel_memory = crear_conexion(ip_kernel_memory, puerto_kernel_memory);
     if (socket_kernel_memory < 0) {
-        report_error("[STICK] Error conectando con Kernel Memory");
+        return -1;
+    }
+
+    int operacion = OP_HANDSHAKE_STICK;
+    ssize_t enviados = send(socket_kernel_memory, &operacion, sizeof(operacion), 0);
+    if (enviados != sizeof(operacion)) {
+        close(socket_kernel_memory);
+        socket_kernel_memory = -1;
+        return -1;
     }
 
     log_info(logger, "## Conectado a Kernel Memory");
+    return 0;
 }
 
 void *atender_cpu(void *arg)
@@ -204,7 +213,9 @@ int main(int argc, char *argv[])
     cargar_config(argv[1]);
     inicializar_logger();
     reservar_memoria(argv[2]);
-    conectar_a_kernel_memory();
+    if (conectar_a_kernel_memory() != 0) {
+        report_error("[STICK] Error conectando con Kernel Memory");
+    }
     iniciar_servidor_cpu();
     liberar_recursos();
     return EXIT_SUCCESS;
