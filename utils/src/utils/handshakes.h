@@ -7,6 +7,7 @@
 #define OP_HANDSHAKE_IO 4
 #define OP_HANDSHAKE_STICK 5
 
-
+#define OP_CREATE_PROCESS 10
+#define OP_GET_INSTRUCTION 11
 
 #endif
