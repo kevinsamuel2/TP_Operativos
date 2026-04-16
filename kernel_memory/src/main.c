@@ -12,6 +12,9 @@
 
 static t_config *config;
 static t_log *logger;
+// Espacio libre mock fijo para el checkpoint 2
+static int espacio_libre_mock = 4096;
+
 
 // es una estructura que almacena las instrucciones de un proceso
 typedef struct {
@@ -87,6 +90,13 @@ char* obtener_instruccion(int pid, int pc) {
 	log_info(logger, "## PID: %d - Obtener instrucción: %d - Instrucción: %s", pid, pc, instruccion);
 	return instruccion;
 }
+
+// Checkpoint 2: devuelve espacio libre mock con un valor fijo hardcodeado
+int obtener_espacio_libre_mock(void) 
+{
+    return espacio_libre_mock;
+}
+
 
 int main(int argc, char *argv[])
 {
@@ -221,6 +231,12 @@ int main(int argc, char *argv[])
 					// se manda la instruccion
 					send(socket_cliente, instruccion, len, 0);
 				}
+				break;
+			}
+			case OP_GET_FREE_SPACE: {
+				int espacio = obtener_espacio_libre_mock();
+				send(socket_cliente, &espacio, sizeof(int), 0);
+				log_info(logger, "## Espacio libre mock enviado: %d", espacio);
 				break;
 			}
 			default:
