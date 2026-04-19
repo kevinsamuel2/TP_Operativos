@@ -4,6 +4,7 @@
 // variables 
 t_log* logger;
 t_config_swap* config_swap;
+int socket_memoria;
 
 
 
@@ -60,6 +61,13 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
+    // enviar info inicial a Kernel Memory
+    if (enviar_info_inicial_swap() != 0) 
+    {
+        log_error(logger, "No se pudo enviar la info inicial de SWAP");
+        return EXIT_FAILURE;
+    }
+
     return EXIT_SUCCESS;
 
 }
@@ -69,7 +77,7 @@ int main(int argc, char* argv[]) {
 //conexion de swap (cliente) a kernel memory (servior)
 int conectar_a_memoria(){
     //new socket
-    int socket_memoria = socket(AF_INET, SOCK_STREAM, 0);
+    socket_memoria = socket(AF_INET, SOCK_STREAM, 0);
     //Validar socket_memoria si es -1 tirar error
     if(socket_memoria == -1)
     {
@@ -113,9 +121,59 @@ int conectar_a_memoria(){
 
     log_info(logger, "Handshake enviado a Kernel Memory: %d", operacion);
 
-
-    // Cerrar socket (no se usa más en este checkpoint)
-    close(socket_memoria);
-
     return 0;
 };
+
+
+void* serializar_info_inicial_swap(int block_size, int swap_file_size, uint32_t* size_payload)
+{
+    // casteo las variables para asegurarme de que sean de 4 bytes
+    uint32_t block_size_u = (uint32_t) block_size;
+    uint32_t swap_file_size_u = (uint32_t) swap_file_size;
+    
+    // calculo el tamaño del payload (8 bytes)
+    *size_payload = sizeof(uint32_t) * 2;
+    // creo el buffer con el tamaño de payload
+    void* buffer = malloc(*size_payload);
+    int offset = 0;
+
+    // copio el primer dato al buffer
+    memcpy((char*)buffer + offset, &block_size_u, sizeof(uint32_t));
+    offset += sizeof(uint32_t);
+
+    // copio el segundo dato al buffer
+    memcpy((char*)buffer + offset, &swap_file_size_u, sizeof(uint32_t));
+
+    return buffer;
+}
+
+int enviar_info_inicial_swap()
+{
+    uint32_t opcode = OP_INFO_SWAP;
+    uint32_t size_payload;
+    
+    void* payload  = serializar_info_inicial_swap(config_swap->block_size, config_swap->swap_file_size, &size_payload);
+
+    // Envían el mensaje y validan que se haya enviado
+
+    if (send(socket_memoria, &opcode, sizeof(uint32_t), 0) <= 0) {
+        free(payload);
+        return -1;
+    }
+
+    if (send(socket_memoria, &size_payload, sizeof(uint32_t), 0) <= 0) {
+        free(payload);
+        return -1;
+    }
+
+    if (send(socket_memoria, payload, size_payload, 0) <= 0) {
+        free(payload);
+        return -1;
+    }
+
+    // libero memoria
+    free(payload);
+    log_info(logger, "Info inicial de SWAP enviada correctamente");
+    return 0;
+
+}

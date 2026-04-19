@@ -26,9 +26,10 @@ typedef struct
 
 extern t_log* logger;
 extern t_config_swap* config_swap;
+extern int socket_memoria;
 
 int conectar_a_memoria();
-
-// contenido del .h
+void* serializar_info_inicial_swap(int block_size, int swap_file_size, uint32_t* size_payload);
+int enviar_info_inicial_swap();
 
 #endif

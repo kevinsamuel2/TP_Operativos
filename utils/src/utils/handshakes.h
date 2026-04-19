@@ -8,5 +8,9 @@
 #define OP_HANDSHAKE_STICK 5
 
 
+#define OP_CREATE_PROCESS 10
+#define OP_GET_INSTRUCTION 11
+#define OP_GET_FREE_SPACE 12
+#define OP_INFO_SWAP 13
 
 #endif
