@@ -57,12 +57,14 @@ int main(int argc, char* argv[]) {
     }
 
     // inicializa el archivo swap
-    if (inicializar_archivo_swap() != 0) {
+    if (inicializar_archivo_swap() != 0) 
+    {
         return EXIT_FAILURE;
     }
 
     // Conectar a Kernel Memory
-    if (conectar_a_memoria() != 0) {
+    if (conectar_a_memoria() != 0) 
+    {
         log_error(logger, "Error al conectar con Kernel Memory");
         return EXIT_FAILURE;
     }
@@ -73,10 +75,85 @@ int main(int argc, char* argv[]) {
         log_error(logger, "No se pudo enviar la info inicial de SWAP");
         return EXIT_FAILURE;
     }
+    
+    int operacion_real;
+    while (recv(socket_memoria, &operacion_real, sizeof(int), 0) > 0) 
+    {
+        switch (operacion_real) 
+        {
 
-    return EXIT_SUCCESS;
+            case OP_WRITE_BLOCK: {
+                // recibir numero de bloque
+                int numero_bloque;
 
+                if (recv(socket_memoria, &numero_bloque, sizeof(int), MSG_WAITALL) <= 0) 
+                {
+                    log_error(logger, "Error recibiendo numero de bloque para escritura");
+                    break;
+                }
+
+                void* buffer = malloc(config_swap->block_size);
+                if (buffer == NULL) {
+                    log_error(logger, "No se pudo reservar memoria para escribir el bloque %d", numero_bloque);
+                    break;
+                }
+
+                if (recv(socket_memoria, buffer, config_swap->block_size, MSG_WAITALL) <= 0) 
+                {
+                    log_error(logger, "Error recibiendo contenido del bloque %d", numero_bloque);
+                    free(buffer);
+                    break;
+                }
+
+                int resultado = escribir_bloque(numero_bloque, buffer);
+
+                log_info(logger, "Antes de enviar confirmacion, resultado escritura bloque %d = %d", numero_bloque, resultado);
+                // enviar bytes leidos
+                send(socket_memoria, &resultado, sizeof(int), 0);
+
+                free(buffer);
+                break;
+            }
+
+            case OP_READ_BLOCK: {
+                int numero_bloque;
+
+                // recibe el número de bloque a leer
+                if (recv(socket_memoria, &numero_bloque, sizeof(int), MSG_WAITALL) <= 0) {
+                    log_error(logger, "Error recibiendo numero de bloque para lectura");
+                    break;
+                }
+
+                // lee el bloque desde el archivo swap
+                void* buffer = leer_bloque(numero_bloque);
+                if (buffer == NULL) {
+                    log_error(logger, "Error leyendo el bloque %d", numero_bloque);
+                    break;
+                }
+
+                log_info(logger, "Antes de enviar bloque leido %d, contenido = %s", numero_bloque, (char*)buffer);
+                
+                // envía los bytes leídos a Kernel Memory
+                if (send(socket_memoria, buffer, config_swap->block_size, 0) <= 0) {
+                    log_error(logger, "Error enviando el bloque %d a Kernel Memory", numero_bloque);
+                    free(buffer);
+                    break;
+                }
+
+                free(buffer);
+                break;
+            }
+            default:{
+                log_error(logger, "Operación desconocida: %d", operacion_real);
+                break;
+            }
+
+
+            return EXIT_SUCCESS;
+        }
+    }
 }
+
 
 
 
