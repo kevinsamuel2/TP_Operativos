@@ -5,6 +5,7 @@
 t_log* logger;
 t_config_swap* config_swap;
 int socket_memoria;
+int fd_swap;
 
 
 
@@ -55,7 +56,12 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-      // Conectar a Kernel Memory
+    // inicializa el archivo swap
+    if (inicializar_archivo_swap() != 0) {
+        return EXIT_FAILURE;
+    }
+
+    // Conectar a Kernel Memory
     if (conectar_a_memoria() != 0) {
         log_error(logger, "Error al conectar con Kernel Memory");
         return EXIT_FAILURE;
@@ -97,7 +103,6 @@ int conectar_a_memoria(){
         close(socket_memoria);
         return -1;
     }
-   
 
     // conectar con kernel memory
     if (connect(socket_memoria, (struct sockaddr*)&direccion_memoria, sizeof(direccion_memoria)) == -1)  // paramentros 1: es el socket creado , 2: direccion del servidor con tipo de dato casteado, 3: tamaño que tiene que leer
@@ -175,5 +180,90 @@ int enviar_info_inicial_swap()
     free(payload);
     log_info(logger, "Info inicial de SWAP enviada correctamente");
     return 0;
+}
 
+int inicializar_archivo_swap()
+{
+    // abre el archivo swap para lectura y escritura y si no existe lo crea
+    fd_swap = open(config_swap->swap_file_path, O_RDWR | O_CREAT, 0644);
+
+    if(fd_swap == -1)
+    {
+        log_error(logger, "No se pudo abrir o crear el archivo swap");
+        return -1;
+    }
+
+    // ajusta el tamaño del archivo al valor configurado en SWAP_FILE_SIZE
+    if (ftruncate(fd_swap, config_swap->swap_file_size) == -1)
+    {
+        log_error(logger, "No se pudo ajustar el tamaño del archivo swap");
+        close(fd_swap);
+        return -1;
+    }
+
+    log_info(logger, "Archivo swap inicializado correctamente. Path: %s - Tamaño: %d", config_swap->swap_file_path, config_swap->swap_file_size);
+
+    return 0;
+}
+
+int escribir_bloque(int numero_bloque, void* datos)
+{
+    // calcula desde qué byte del archivo empieza ese bloque
+    off_t offset = numero_bloque * config_swap->block_size;
+
+    // mueve el puntero del archivo a la posición del bloque
+    if (lseek(fd_swap, offset, SEEK_SET) == -1)
+    {
+        log_error(logger, "No se pudo posicionar el puntero en el bloque %d", numero_bloque);
+        return -1;
+    }
+
+    // escribo en el archivo
+    ssize_t bytes_escritos = write(fd_swap, datos, config_swap->block_size);
+
+    // valida si se escribió correctamente todo el bloque
+    if (bytes_escritos != config_swap->block_size)
+    {
+        log_error(logger, "Error escribiendo el bloque %d", numero_bloque);
+        return -1;
+    }
+
+    // log obligatorio de escritura
+    log_info(logger, "## Escritura del bloque: %d", numero_bloque);
+
+    return 0;
+}
+
+void* leer_bloque(int numero_bloque)
+{
+    off_t offset = numero_bloque * config_swap->block_size;
+    
+    void* buffer = malloc(config_swap->block_size);
+    if (buffer == NULL)
+    {
+        log_error(logger, "No se pudo reservar memoria para leer el bloque %d", numero_bloque);
+        return NULL;
+    }
+
+    // mueve el puntero del archivo a la posición del bloque
+    if (lseek(fd_swap, offset, SEEK_SET) == -1)
+    {
+        log_error(logger, "No se pudo posicionar el puntero en el bloque %d", numero_bloque);
+        free(buffer);
+        return NULL;
+    }
+
+    ssize_t bytes_leidos = read(fd_swap, buffer, config_swap->block_size);
+
+    // valida si se leyo correctamente todo el bloque
+    if (bytes_leidos != config_swap->block_size)
+    {
+        log_error(logger, "Error leyendo el bloque %d", numero_bloque);
+        free(buffer);
+        return NULL;
+    }
+
+    log_info(logger, "## Lectura del bloque: %d", numero_bloque);
+
+    return buffer;
 }

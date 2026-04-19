@@ -12,6 +12,8 @@
 #include <commons/log.h>
 #include <commons/config.h>
 #include <utils/handshakes.h>
+#include <fcntl.h>
+
 
 // estructura para poder usar datos del kernel que fueron leidos por el config como variables globale 
 typedef struct 
@@ -27,9 +29,13 @@ typedef struct
 extern t_log* logger;
 extern t_config_swap* config_swap;
 extern int socket_memoria;
+extern int fd_swap;
 
 int conectar_a_memoria();
 void* serializar_info_inicial_swap(int block_size, int swap_file_size, uint32_t* size_payload);
 int enviar_info_inicial_swap();
+int inicializar_archivo_swap();
+int escribir_bloque(int numero_bloque, void* datos);
+void* leer_bloque(int numero_bloque);
 
 #endif
