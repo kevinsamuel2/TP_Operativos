@@ -7,6 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <stdint.h>
 #include "../../utils/src/utils/hello.h"
 #include <utils/handshakes.h>
 
@@ -14,6 +15,8 @@ static t_config *config;
 static t_log *logger;
 // Espacio libre mock fijo para el checkpoint 2
 static int espacio_libre_mock = 4096;
+static int swap_block_size = 0;
+static int swap_file_size = 0;
 
 
 // es una estructura que almacena las instrucciones de un proceso
@@ -237,6 +240,50 @@ int main(int argc, char *argv[])
 				int espacio = obtener_espacio_libre_mock();
 				send(socket_cliente, &espacio, sizeof(int), 0);
 				log_info(logger, "## Espacio libre mock enviado: %d", espacio);
+				break;
+			}
+			case OP_INFO_SWAP: {
+
+				// guarda el tamaño del payload
+				uint32_t size_payload;
+
+				// recibe el tamaño del payload desde SWAP
+				if (recv(socket_cliente, &size_payload, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+					log_error(logger, "Error recibiendo size_payload de SWAP");
+					break;
+				}
+
+				// reserva memoria para guardar el payload recibido
+				void* buffer = malloc(size_payload);
+				if (buffer == NULL) {
+					log_error(logger, "No se pudo reservar memoria para recibir info de SWAP");
+					break;
+				}
+
+    			// recibe el payload completo
+				if (recv(socket_cliente, buffer, size_payload, MSG_WAITALL) <= 0) {
+					log_error(logger, "Error recibiendo payload de SWAP");
+					free(buffer);
+					break;
+				}
+
+				uint32_t block_size_recibido;
+				uint32_t swap_file_size_recibido;
+				int offset = 0;
+
+				// copia el primer dato del buffer (block_size=
+				memcpy(&block_size_recibido, (char*)buffer + offset, sizeof(uint32_t));
+				offset += sizeof(uint32_t);
+
+				// copia el segundo dato del buffer (swap_file_size)
+				memcpy(&swap_file_size_recibido, (char*)buffer + offset, sizeof(uint32_t));
+
+				swap_block_size = (int) block_size_recibido;
+				swap_file_size = (int) swap_file_size_recibido;
+
+				log_info(logger, "SWAP informó BLOCK_SIZE=%d y SWAP_FILE_SIZE=%d",swap_block_size, swap_file_size);
+
+				free(buffer);
 				break;
 			}
 			default:
