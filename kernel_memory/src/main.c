@@ -66,7 +66,7 @@ int main(int argc, char *argv[])
 	while(1)
 	{
 		int socket_cliente = tcp_esperar_cliente(socket_servidor);
-		//valida que el socket no llegue vacio
+		// Valida que la aceptacion de cliente haya sido exitosa
 		if (socket_cliente < 0)
 		{
 			log_error(logger, "Error al aceptar la conexión de un cliente");
