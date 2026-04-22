@@ -1,12 +1,11 @@
 #include <utils/hello.h>
 #include "swap.h"
 
-// variables 
-t_log* logger;
-t_config_swap* config_swap;
-int socket_memoria;
-int fd_swap;
-
+// variables globales inicializadas para no cerrar nada antes de tiempo 
+t_log* logger = NULL;
+t_config_swap* config_swap = NULL;
+int socket_memoria = -1;
+int fd_swap = -1;
 
 
 int main(int argc, char* argv[]) {
@@ -52,13 +51,14 @@ int main(int argc, char* argv[]) {
     if (config_swap->swap_file_size % config_swap->block_size != 0) 
     {
         fprintf(stderr, "Error: SWAP_FILE_SIZE debe ser múltiplo de BLOCK_SIZE\n");
-        config_destroy(config);
+        liberar_recursos(config);
         return EXIT_FAILURE;
     }
 
     // inicializa el archivo swap
     if (inicializar_archivo_swap() != 0) 
     {
+        liberar_recursos(config);
         return EXIT_FAILURE;
     }
 
@@ -66,6 +66,7 @@ int main(int argc, char* argv[]) {
     if (conectar_a_memoria() != 0) 
     {
         log_error(logger, "Error al conectar con Kernel Memory");
+        liberar_recursos(config);
         return EXIT_FAILURE;
     }
 
@@ -73,6 +74,7 @@ int main(int argc, char* argv[]) {
     if (enviar_info_inicial_swap() != 0) 
     {
         log_error(logger, "No se pudo enviar la info inicial de SWAP");
+        liberar_recursos(config);
         return EXIT_FAILURE;
     }
     
@@ -92,6 +94,14 @@ int main(int argc, char* argv[]) {
                     break;
                 }
 
+                int cantidad_bloques = config_swap->swap_file_size / config_swap->block_size;
+                // valida que el número de bloque exista dentro del archivo swap
+                if (numero_bloque < 0 || numero_bloque >= cantidad_bloques) 
+                {
+                    log_error(logger, "Numero de bloque invalido: %d", numero_bloque);
+                    break;
+                }
+
                 void* buffer = malloc(config_swap->block_size);
                 if (buffer == NULL) {
                     log_error(logger, "No se pudo reservar memoria para escribir el bloque %d", numero_bloque);
@@ -107,9 +117,13 @@ int main(int argc, char* argv[]) {
 
                 int resultado = escribir_bloque(numero_bloque, buffer);
 
-                log_info(logger, "Antes de enviar confirmacion, resultado escritura bloque %d = %d", numero_bloque, resultado);
-                // enviar bytes leidos
-                send(socket_memoria, &resultado, sizeof(int), 0);
+                // enviar resultado de la operación a Kernel Memory
+                if (send(socket_memoria, &resultado, sizeof(int), 0) <= 0) 
+                {
+                    log_error(logger, "Error enviando resultado de escritura a Kernel Memory");
+                    free(buffer);
+                    break;
+                }
 
                 free(buffer);
                 break;
@@ -124,6 +138,14 @@ int main(int argc, char* argv[]) {
                     break;
                 }
 
+                int cantidad_bloques = config_swap->swap_file_size / config_swap->block_size;
+                // valida que el número de bloque exista dentro del archivo swap
+                if (numero_bloque < 0 || numero_bloque >= cantidad_bloques) 
+                {
+                    log_error(logger, "Numero de bloque invalido: %d", numero_bloque);
+                    break;
+                }
+
                 // lee el bloque desde el archivo swap
                 void* buffer = leer_bloque(numero_bloque);
                 if (buffer == NULL) {
@@ -131,7 +153,6 @@ int main(int argc, char* argv[]) {
                     break;
                 }
 
-                log_info(logger, "Antes de enviar bloque leido %d, contenido = %s", numero_bloque, (char*)buffer);
                 
                 // envía los bytes leídos a Kernel Memory
                 if (send(socket_memoria, buffer, config_swap->block_size, 0) <= 0) {
@@ -147,11 +168,11 @@ int main(int argc, char* argv[]) {
                 log_error(logger, "Operación desconocida: %d", operacion_real);
                 break;
             }
-
-
-            return EXIT_SUCCESS;
         }
     }
+
+    liberar_recursos(config);
+    return EXIT_SUCCESS;
 }
 
 
@@ -343,4 +364,37 @@ void* leer_bloque(int numero_bloque)
     log_info(logger, "## Lectura del bloque: %d", numero_bloque);
 
     return buffer;
+}
+
+
+void liberar_recursos(t_config* config) {
+    
+    if (socket_memoria != -1) 
+    {
+        close(socket_memoria);
+    }
+
+    if (fd_swap != -1) 
+    {
+        close(fd_swap);
+    }
+
+    if (logger != NULL) 
+    {
+        log_destroy(logger);
+    }
+
+    if (config != NULL) 
+    {
+        config_destroy(config);
+    }
+
+    if (config_swap != NULL) 
+    {
+        free(config_swap->log_level);
+        free(config_swap->swap_file_path);
+        free(config_swap->ip_kernel_memory);
+        free(config_swap->puerto_kernel_memory);
+        free(config_swap);
+    }
 }

@@ -13,9 +13,10 @@
 #include <commons/config.h>
 #include <utils/handshakes.h>
 #include <fcntl.h>
+#include <stdint.h>
 
 
-// estructura para poder usar datos del kernel que fueron leidos por el config como variables globale 
+// estructura con los datos leídos desde el archivo de configuración de SWAPs 
 typedef struct 
 {
     char* log_level;
@@ -37,5 +38,6 @@ int enviar_info_inicial_swap();
 int inicializar_archivo_swap();
 int escribir_bloque(int numero_bloque, void* datos);
 void* leer_bloque(int numero_bloque);
+void liberar_recursos(t_config* config);
 
 #endif
