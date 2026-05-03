@@ -1,0 +1,39 @@
+#ifndef INSTRUCCIONES_H_
+#define INSTRUCCIONES_H_
+
+#include "cpu.h"
+
+typedef enum
+{
+    INST_NOOP,
+    INST_SET,
+    INST_SUM,
+    INST_SUB,
+    INST_JNZ,
+    INST_EXIT,
+    INST_SYSCALL,
+    INST_PENDIENTE_MEMORIA,
+    INST_DESCONOCIDA
+} t_tipo_instruccion;
+
+typedef enum
+{
+    RES_CONTINUAR,
+    RES_FIN_PROCESO,
+    RES_SYSCALL,
+    RES_ERROR
+} t_resultado_instruccion;
+
+typedef struct
+{
+    t_tipo_instruccion tipo;
+    char opcode[32];
+    char arg1[64];
+    char arg2[64];
+} t_instruccion_decodificada;
+
+void inicializar_registros(t_registros_cpu* registros);
+t_instruccion_decodificada decodificar_instruccion(const char* texto);
+t_resultado_instruccion ejecutar_instruccion(t_registros_cpu* registros, t_instruccion_decodificada instruccion, bool* pc_modificado);
+
+#endif
