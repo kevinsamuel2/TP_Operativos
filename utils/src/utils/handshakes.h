@@ -12,5 +12,11 @@
 #define OP_GET_FREE_SPACE 12
 #define OP_INFO_SWAP 13
 
+#define OP_CREATE_PROCESS 10
+#define OP_GET_INSTRUCTION 11
+#define OP_GET_FREE_SPACE 12
+#define OP_INFO_SWAP 13
+#define OP_READ_BLOCK 14
+#define OP_WRITE_BLOCK 15
 
 #endif

@@ -157,13 +157,9 @@ int main(int argc, char *argv[])
 	// Bucle principal de aceptación de conexiones
 	while(1) {
 		int socket_cliente = tcp_esperar_cliente(socket_servidor);
-<<<<<<< HEAD
 		// Valida que la aceptacion de cliente haya sido exitosa
 		if (socket_cliente < 0)
 		{
-=======
-		if (socket_cliente < 0) {
->>>>>>> origin/kernel-memory
 			log_error(logger, "Error al aceptar la conexión de un cliente");
 			continue;
 		}
