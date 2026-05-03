@@ -8,6 +8,18 @@ static t_log* logger;
 static t_config_kernel* config_kernel;
 static int socket_kernel_memory = -1;
 
+// Colas globales
+t_list* cola_block;
+t_list* cola_susp_block;
+t_list* cola_susp_ready;
+t_queue* cola_ready;
+
+// Mutex para colas
+pthread_mutex_t mutex_cola_block;
+pthread_mutex_t mutex_cola_susp_block;
+pthread_mutex_t mutex_cola_susp_ready;
+pthread_mutex_t mutex_cola_ready;
+
 static int cargar_configuracion(char* config_path);
 static void inicializar_logger(void);
 static int conectar_a_memoria(void);
@@ -17,6 +29,9 @@ static void liberar_recursos(void);
 static void validar_argumentos(int argc, char* argv[]);
 static void inicializar_sistema(char* config_path);
 static void conectar_e_iniciar_servidor(void);
+static void inicializar_colas_y_mutex(void);
+static void* hilo_suspension_timeout(void* arg);
+static bool comparar_prioridad_tiempo(void* a, void* b);
 
 int main(int argc, char* argv[]) {
     validar_argumentos(argc, argv);
@@ -38,6 +53,19 @@ static void inicializar_sistema(char* config_path) {
         exit(EXIT_FAILURE);
     }
     inicializar_logger();
+    inicializar_colas_y_mutex();
+}
+
+static void inicializar_colas_y_mutex() {
+    cola_block = list_create();
+    cola_susp_block = list_create();
+    cola_susp_ready = list_create();
+    cola_ready = queue_create();
+
+    pthread_mutex_init(&mutex_cola_block, NULL);
+    pthread_mutex_init(&mutex_cola_susp_block, NULL);
+    pthread_mutex_init(&mutex_cola_susp_ready, NULL);
+    pthread_mutex_init(&mutex_cola_ready, NULL);
 }
 
 static void conectar_e_iniciar_servidor(void) {
@@ -65,6 +93,7 @@ static int cargar_configuracion(char* config_path) {
     const char* ip_memoria = config_get_string_value(config, "IP_MEMORIA");
     const char* puerto_memoria = config_get_string_value(config, "PUERTO_MEMORIA");
     const char* puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
+    int suspension_timeout = config_get_int_value(config, "SUSPENSION_TIMEOUT");
 
     if (log_level == NULL || ip_memoria == NULL || puerto_memoria == NULL || puerto_escucha == NULL) {
         config_destroy(config);
@@ -76,6 +105,7 @@ static int cargar_configuracion(char* config_path) {
     config_kernel->ip_memoria = strdup(ip_memoria);
     config_kernel->puerto_memoria = strdup(puerto_memoria);
     config_kernel->puerto_escucha = strdup(puerto_escucha);
+    config_kernel->suspension_timeout = suspension_timeout;
 
     config_destroy(config);
     return 0;
@@ -197,4 +227,137 @@ static void liberar_recursos(void) {
         free(config_kernel);
         config_kernel = NULL;
     }
+
+    // Destruir colas y mutex
+    list_destroy(cola_block);
+    list_destroy(cola_susp_block);
+    list_destroy(cola_susp_ready);
+    queue_destroy(cola_ready);
+
+    pthread_mutex_destroy(&mutex_cola_block);
+    pthread_mutex_destroy(&mutex_cola_susp_block);
+    pthread_mutex_destroy(&mutex_cola_susp_ready);
+    pthread_mutex_destroy(&mutex_cola_ready);
+}
+
+// Funciones auxiliares
+// static bool pcb_por_pid(void* item, void* pid) {
+//     t_pcb* pcb = (t_pcb*)item;
+//     return pcb->pid == *(uint32_t*)pid;
+// }
+
+// Función para bloquear proceso
+void bloquear_proceso(t_pcb* pcb) {
+    pthread_mutex_lock(&mutex_cola_block);
+    list_add(cola_block, pcb);
+    pthread_mutex_unlock(&mutex_cola_block);
+
+    // Crear hilo detached para timeout
+    pthread_t hilo_timeout;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+
+    uint32_t* pid = malloc(sizeof(uint32_t));
+    *pid = pcb->pid;
+    pthread_create(&hilo_timeout, &attr, hilo_suspension_timeout, pid);
+    pthread_attr_destroy(&attr);
+}
+
+// Hilo para manejar el timeout de suspensión
+static void* hilo_suspension_timeout(void* arg) {
+    uint32_t pid = *(uint32_t*)arg;
+    free(arg);
+
+    usleep(config_kernel->suspension_timeout * 1000); // milisegundos a microsegundos
+
+    pthread_mutex_lock(&mutex_cola_block);
+    t_pcb* pcb = NULL;
+    int index = -1;
+    for (int i = 0; i < list_size(cola_block); i++) {
+        t_pcb* p = list_get(cola_block, i);
+        if (p->pid == pid) {
+            pcb = p;
+            index = i;
+            break;
+        }
+    }
+    if (pcb != NULL) {
+        list_remove(cola_block, index);
+        pthread_mutex_unlock(&mutex_cola_block);
+
+        pcb->estado = SUSP_BLOCK;
+        pcb->tiempo_suspendido = time(NULL);
+
+        pthread_mutex_lock(&mutex_cola_susp_block);
+        list_add(cola_susp_block, pcb);
+        pthread_mutex_unlock(&mutex_cola_susp_block);
+
+        log_info(logger, "## (%d) Pasa del estado BLOCK al estado SUSP_BLOCK", pcb->pid);
+    } else {
+        pthread_mutex_unlock(&mutex_cola_block);
+    }
+
+    return NULL;
+}
+
+// Función para intentar desuspender procesos
+void intentar_desuspender_procesos() {
+    t_list* procesos_a_desuspender = list_create();
+
+    // Juntar procesos de susp_block y susp_ready
+    pthread_mutex_lock(&mutex_cola_susp_block);
+    list_add_all(procesos_a_desuspender, cola_susp_block);
+    pthread_mutex_unlock(&mutex_cola_susp_block);
+
+    pthread_mutex_lock(&mutex_cola_susp_ready);
+    list_add_all(procesos_a_desuspender, cola_susp_ready);
+    pthread_mutex_unlock(&mutex_cola_susp_ready);
+
+    // Ordenar por prioridad (mayor primero), desempate por tiempo_suspendido (mayor tiempo primero)
+    list_sort(procesos_a_desuspender, (void*)comparar_prioridad_tiempo);
+
+    // Iterar y desuspender si hay espacio
+    for (int i = 0; i < list_size(procesos_a_desuspender); i++) {
+        t_pcb* pcb = list_get(procesos_a_desuspender, i);
+        if (consultar_espacio_memoria(pcb)) {
+            // Sacar de su cola original
+            if (pcb->estado == SUSP_BLOCK) {
+                pthread_mutex_lock(&mutex_cola_susp_block);
+                list_remove_element(cola_susp_block, pcb);
+                pthread_mutex_unlock(&mutex_cola_susp_block);
+            } else if (pcb->estado == SUSP_READY) {
+                pthread_mutex_lock(&mutex_cola_susp_ready);
+                list_remove_element(cola_susp_ready, pcb);
+                pthread_mutex_unlock(&mutex_cola_susp_ready);
+            }
+
+            pcb->estado = READY;
+            pthread_mutex_lock(&mutex_cola_ready);
+            queue_push(cola_ready, pcb);
+            pthread_mutex_unlock(&mutex_cola_ready);
+
+            char* estado_anterior = (pcb->estado == SUSP_BLOCK) ? "SUSP_BLOCK" : "SUSP_READY";
+            log_info(logger, "## (%d) Pasa del estado %s al estado READY", pcb->pid, estado_anterior);
+        }
+    }
+
+    list_destroy(procesos_a_desuspender);
+}
+
+// Función de comparación para ordenar: mayor prioridad primero, desempate mayor tiempo_suspendido
+static bool comparar_prioridad_tiempo(void* a, void* b) {
+    t_pcb* pcb_a = (t_pcb*)a;
+    t_pcb* pcb_b = (t_pcb*)b;
+
+    if (pcb_a->prioridad != pcb_b->prioridad) {
+        return pcb_a->prioridad > pcb_b->prioridad; // Mayor prioridad primero
+    }
+    return pcb_a->tiempo_suspendido > pcb_b->tiempo_suspendido; // Mayor tiempo primero
+}
+
+// Mock de consultar espacio memoria
+bool consultar_espacio_memoria(t_pcb* pcb) {
+    // Esqueleto: siempre devuelve true para testing
+    return true;
 }
