@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <stdint.h>
 #include "kernel-scheduler.h"
 #include "../../utils/src/utils/hello.h"
@@ -13,12 +14,23 @@ t_list* cola_block;
 t_list* cola_susp_block;
 t_list* cola_susp_ready;
 t_queue* cola_ready;
-
+t_queue* cola_new;
+t_queue* cola_ready_fifo;
+t_queue* cola_ready_rr;
+t_list* cola_exec;
 // Mutex para colas
 pthread_mutex_t mutex_cola_block;
 pthread_mutex_t mutex_cola_susp_block;
 pthread_mutex_t mutex_cola_susp_ready;
 pthread_mutex_t mutex_cola_ready;
+pthread_mutex_t mutex_cola_new;
+pthread_mutex_t mutex_cola_ready_fifo;
+pthread_mutex_t mutex_cola_ready_rr;
+pthread_mutex_t mutex_cola_exec;
+
+sem_t sem_procesos_new;
+sem_t sem_procesos_ready;
+sem_t sem_grado_multiprogramacion;
 
 static int cargar_configuracion(char* config_path);
 static void inicializar_logger(void);
@@ -27,15 +39,24 @@ static void iniciar_servidor(void);
 static void* manejar_cliente(void* arg);
 static void liberar_recursos(void);
 static void validar_argumentos(int argc, char* argv[]);
-static void inicializar_sistema(char* config_path);
+static void inicializar_sistema(char* config_path, char* proceso_inicial);
+static void crear_procesos_iniciales(const char* spec);
+static bool solo_digitos(const char* s);
+static void encolar_en_ready_por_algoritmo(t_pcb* pcb);
 static void conectar_e_iniciar_servidor(void);
 static void inicializar_colas_y_mutex(void);
 static void* hilo_suspension_timeout(void* arg);
 static bool comparar_prioridad_tiempo(void* a, void* b);
-
+static void* hilo_planificador_largo_plazo(void* arg);
+static void iniciar_planificadores(void);
+static void* hilo_planificador_corto_plazo(void* arg);
+static t_pcb* obtener_siguiente_ready(void);
+static void despachar_a_exec(t_pcb* pcb);
+static void quitar_de_exec(t_pcb* pcb);
+static void manejar_fin_rafaga(t_pcb* pcb, bool bloqueo, bool finalizo);
 int main(int argc, char* argv[]) {
     validar_argumentos(argc, argv);
-    inicializar_sistema(argv[1]);
+    inicializar_sistema(argv[1], argv[2]);
     conectar_e_iniciar_servidor();
     return EXIT_SUCCESS;
 }
@@ -47,13 +68,91 @@ static void validar_argumentos(int argc, char* argv[]) {
     }
 }
 
-static void inicializar_sistema(char* config_path) {
+static void inicializar_sistema(char* config_path, char* proceso_inicial) {
     if (cargar_configuracion(config_path) != 0) {
         fprintf(stderr, "Error al cargar el archivo de configuración: %s\n", config_path);
         exit(EXIT_FAILURE);
     }
     inicializar_logger();
     inicializar_colas_y_mutex();
+    iniciar_planificadores();
+    crear_procesos_iniciales(proceso_inicial);
+}
+
+static bool solo_digitos(const char* s) {
+    if (s == NULL || *s == '\0') {
+        return false;
+    }
+    for (const char* p = s; *p != '\0'; p++) {
+        if (!isdigit((unsigned char)*p)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void crear_procesos_iniciales(const char* spec) {
+    if (spec == NULL || spec[0] == '\0') {
+        log_info(logger, "Sin proceso inicial: no se crean PCBs de arranque");
+        return;
+    }
+
+    if (solo_digitos(spec)) {
+        int n = atoi(spec);
+        if (n < 1) {
+            n = 1;
+        }
+        if (n > 64) {
+            n = 64;
+        }
+        log_info(logger, "Creando %d proceso(s) inicial(es) (argumento numerico)", n);
+        for (int i = 1; i <= n; i++) {
+            t_pcb* pcb = calloc(1, sizeof(t_pcb));
+            if (pcb == NULL) {
+                log_error(logger, "Sin memoria para PCB inicial");
+                continue;
+            }
+            pcb->pid = (uint32_t)i;
+            pcb->prioridad = 1;
+            pcb->program_counter = 0;
+            encolar_en_new(pcb);
+        }
+        return;
+    }
+
+    FILE* f = fopen(spec, "r");
+    if (f == NULL) {
+        log_error(logger, "No se pudo abrir archivo de proceso inicial: %s", spec);
+        return;
+    }
+
+    char linea[128];
+    int creados = 0;
+    while (fgets(linea, sizeof(linea), f) != NULL) {
+        char* p = linea;
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p == '\0' || *p == '\n' || *p == '#') {
+            continue;
+        }
+        unsigned long pid = strtoul(p, NULL, 10);
+        if (pid == 0 || pid > UINT32_MAX) {
+            continue;
+        }
+        t_pcb* pcb = calloc(1, sizeof(t_pcb));
+        if (pcb == NULL) {
+            log_error(logger, "Sin memoria para PCB inicial");
+            continue;
+        }
+        pcb->pid = (uint32_t)pid;
+        pcb->prioridad = 1;
+        pcb->program_counter = 0;
+        encolar_en_new(pcb);
+        creados++;
+    }
+    fclose(f);
+    log_info(logger, "Procesos iniciales desde archivo: %d PCB(s)", creados);
 }
 
 static void inicializar_colas_y_mutex() {
@@ -61,13 +160,200 @@ static void inicializar_colas_y_mutex() {
     cola_susp_block = list_create();
     cola_susp_ready = list_create();
     cola_ready = queue_create();
+    cola_new = queue_create();
+    cola_ready_fifo = queue_create();
+    cola_ready_rr = queue_create();
+    cola_exec = list_create();
 
+    pthread_mutex_init(&mutex_cola_new, NULL);
+    pthread_mutex_init(&mutex_cola_ready_fifo, NULL);
+    pthread_mutex_init(&mutex_cola_ready_rr, NULL);
+    pthread_mutex_init(&mutex_cola_exec, NULL);
     pthread_mutex_init(&mutex_cola_block, NULL);
     pthread_mutex_init(&mutex_cola_susp_block, NULL);
     pthread_mutex_init(&mutex_cola_susp_ready, NULL);
     pthread_mutex_init(&mutex_cola_ready, NULL);
+    sem_init(&sem_procesos_new, 0, 0);
+    sem_init(&sem_procesos_ready, 0, 0);
+    sem_init(&sem_grado_multiprogramacion, 0, config_kernel->grado_multiprogramacion);
+}
+static void iniciar_planificadores(void) {
+    pthread_t hilo_largo_plazo;
+    pthread_t hilo_corto_plazo;
+
+    if (pthread_create(&hilo_largo_plazo, NULL, hilo_planificador_largo_plazo, NULL) != 0) {
+        log_error(logger, "No se pudo crear el hilo de planificacion de largo plazo");
+        liberar_recursos();
+        exit(EXIT_FAILURE);
+    }
+
+    if (pthread_create(&hilo_corto_plazo, NULL, hilo_planificador_corto_plazo, NULL) != 0) {
+        log_error(logger, "No se pudo crear el hilo de planificacion de corto plazo");
+        liberar_recursos();
+        exit(EXIT_FAILURE);
+    }
+
+    pthread_detach(hilo_largo_plazo);
+    pthread_detach(hilo_corto_plazo);
+}
+static void encolar_en_ready_por_algoritmo(t_pcb* pcb) {
+    if (pcb == NULL) {
+        return;
+    }
+
+    pcb->estado = READY;
+    pcb->tiempo_llegada_ready = time(NULL);
+
+    if (config_kernel->algoritmo_corto_plazo == FIFO_ALG) {
+        pthread_mutex_lock(&mutex_cola_ready_fifo);
+        queue_push(cola_ready_fifo, pcb);
+        pthread_mutex_unlock(&mutex_cola_ready_fifo);
+    } else {
+        pcb->quantum_restante = config_kernel->rr_quantum_ms;
+        pthread_mutex_lock(&mutex_cola_ready_rr);
+        queue_push(cola_ready_rr, pcb);
+        pthread_mutex_unlock(&mutex_cola_ready_rr);
+    }
+
+    sem_post(&sem_procesos_ready);
 }
 
+void encolar_en_new(t_pcb* pcb) {
+    if (pcb == NULL) {
+        return;
+    }
+
+    pcb->estado = NEW;
+    pcb->tiempo_llegada_new = time(NULL);
+
+    pthread_mutex_lock(&mutex_cola_new);
+    queue_push(cola_new, pcb);
+    pthread_mutex_unlock(&mutex_cola_new);
+
+    log_info(logger, "## (%d) Pasa al estado NEW", pcb->pid);
+    sem_post(&sem_procesos_new);
+}
+static void* hilo_planificador_largo_plazo(void* arg) {
+    (void)arg;
+
+    while (1) {
+        sem_wait(&sem_procesos_new);
+        sem_wait(&sem_grado_multiprogramacion);
+
+        pthread_mutex_lock(&mutex_cola_new);
+        t_pcb* pcb = queue_pop(cola_new);
+        pthread_mutex_unlock(&mutex_cola_new);
+
+        if (pcb == NULL) {
+            sem_post(&sem_grado_multiprogramacion);
+            continue;
+        }
+
+        encolar_en_ready_por_algoritmo(pcb);
+
+        log_info(logger, "## (%d) Pasa del estado NEW al estado READY", pcb->pid);
+    }
+
+    return NULL;
+}
+static t_pcb* obtener_siguiente_ready(void) {
+    t_pcb* pcb = NULL;
+
+    if (config_kernel->algoritmo_corto_plazo == FIFO_ALG) {
+        pthread_mutex_lock(&mutex_cola_ready_fifo);
+        if (!queue_is_empty(cola_ready_fifo)) {
+            pcb = queue_pop(cola_ready_fifo);
+        }
+        pthread_mutex_unlock(&mutex_cola_ready_fifo);
+    } else {
+        pthread_mutex_lock(&mutex_cola_ready_rr);
+        if (!queue_is_empty(cola_ready_rr)) {
+            pcb = queue_pop(cola_ready_rr);
+        }
+        pthread_mutex_unlock(&mutex_cola_ready_rr);
+    }
+
+    return pcb;
+}
+
+static void despachar_a_exec(t_pcb* pcb) {
+    if (pcb == NULL) {
+        return;
+    }
+
+    pcb->estado = EXEC;
+
+    pthread_mutex_lock(&mutex_cola_exec);
+    list_add(cola_exec, pcb);
+    pthread_mutex_unlock(&mutex_cola_exec);
+
+    log_info(logger, "## (%d) Pasa del estado READY al estado EXEC", pcb->pid);
+}
+
+static void quitar_de_exec(t_pcb* pcb) {
+    pthread_mutex_lock(&mutex_cola_exec);
+    list_remove_element(cola_exec, pcb);
+    pthread_mutex_unlock(&mutex_cola_exec);
+}
+
+static void manejar_fin_rafaga(t_pcb* pcb, bool bloqueo, bool finalizo) {
+    if (pcb == NULL) {
+        return;
+    }
+
+    quitar_de_exec(pcb);
+
+    if (finalizo) {
+        pcb->estado = EXIT;
+        log_info(logger, "## (%d) Pasa del estado EXEC al estado EXIT", pcb->pid);
+        sem_post(&sem_grado_multiprogramacion);
+        free(pcb);
+        return;
+    }
+
+    if (bloqueo) {
+        log_info(logger, "## (%d) Pasa del estado EXEC al estado BLOCK", pcb->pid);
+        bloquear_proceso(pcb);
+        return;
+    }
+
+    if (config_kernel->algoritmo_corto_plazo == RR_ALG) {
+        log_info(logger, "## (%d) Desalojado por quantum. Pasa de EXEC a READY", pcb->pid);
+        encolar_en_ready_por_algoritmo(pcb);
+        return;
+    }
+
+    pcb->estado = EXIT;
+    log_info(logger, "## (%d) Pasa del estado EXEC al estado EXIT (FIFO)", pcb->pid);
+    sem_post(&sem_grado_multiprogramacion);
+    free(pcb);
+}
+
+static void* hilo_planificador_corto_plazo(void* arg) {
+    (void)arg;
+
+    while (1) {
+        sem_wait(&sem_procesos_ready);
+
+        t_pcb* pcb = obtener_siguiente_ready();
+        if (pcb == NULL) {
+            sem_post(&sem_procesos_ready);
+            continue;
+        }
+
+        despachar_a_exec(pcb);
+
+        if (config_kernel->algoritmo_corto_plazo == FIFO_ALG) {
+            usleep(200 * 1000);
+            manejar_fin_rafaga(pcb, false, true);
+        } else {
+            usleep(config_kernel->rr_quantum_ms * 1000);
+            manejar_fin_rafaga(pcb, false, false);
+        }
+    }
+
+    return NULL;
+}
 static void conectar_e_iniciar_servidor(void) {
     if (conectar_a_memoria() != 0) {
         log_error(logger, "Error al conectar con Kernel Memory");
@@ -94,6 +380,13 @@ static int cargar_configuracion(char* config_path) {
     const char* puerto_memoria = config_get_string_value(config, "PUERTO_MEMORIA");
     const char* puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
     int suspension_timeout = config_get_int_value(config, "SUSPENSION_TIMEOUT");
+    const char* algoritmo_corto_plazo = config_get_string_value(config, "ALGORITMO_CORTO_PLAZO");
+    int rr_quantum_ms = config_has_property(config, "RR_QUANTUM_MS")
+        ? config_get_int_value(config, "RR_QUANTUM_MS")
+        : 1500;
+    int grado_multiprogramacion = config_has_property(config, "GRADO_MULTIPROGRAMACION")
+        ? config_get_int_value(config, "GRADO_MULTIPROGRAMACION")
+        : 2;
 
     if (log_level == NULL || ip_memoria == NULL || puerto_memoria == NULL || puerto_escucha == NULL) {
         config_destroy(config);
@@ -106,6 +399,13 @@ static int cargar_configuracion(char* config_path) {
     config_kernel->puerto_memoria = strdup(puerto_memoria);
     config_kernel->puerto_escucha = strdup(puerto_escucha);
     config_kernel->suspension_timeout = suspension_timeout;
+    config_kernel->algoritmo_corto_plazo = FIFO_ALG;
+    if (algoritmo_corto_plazo != NULL && strcmp(algoritmo_corto_plazo, "RR") == 0) {
+        config_kernel->algoritmo_corto_plazo = RR_ALG;
+    }
+    config_kernel->rr_quantum_ms = rr_quantum_ms > 0 ? (uint32_t)rr_quantum_ms : 1500;
+    config_kernel->grado_multiprogramacion =
+        grado_multiprogramacion > 0 ? (uint32_t)grado_multiprogramacion : 2;
 
     config_destroy(config);
     return 0;
@@ -233,11 +533,23 @@ static void liberar_recursos(void) {
     list_destroy(cola_susp_block);
     list_destroy(cola_susp_ready);
     queue_destroy(cola_ready);
+    queue_destroy(cola_new);
+    queue_destroy(cola_ready_fifo);
+    queue_destroy(cola_ready_rr);
+    list_destroy(cola_exec);
 
     pthread_mutex_destroy(&mutex_cola_block);
     pthread_mutex_destroy(&mutex_cola_susp_block);
     pthread_mutex_destroy(&mutex_cola_susp_ready);
     pthread_mutex_destroy(&mutex_cola_ready);
+    pthread_mutex_destroy(&mutex_cola_new);
+    pthread_mutex_destroy(&mutex_cola_ready_fifo);
+    pthread_mutex_destroy(&mutex_cola_ready_rr);
+    pthread_mutex_destroy(&mutex_cola_exec);
+
+    sem_destroy(&sem_procesos_new);
+    sem_destroy(&sem_procesos_ready);
+    sem_destroy(&sem_grado_multiprogramacion);
 }
 
 // Funciones auxiliares
@@ -321,7 +633,8 @@ void intentar_desuspender_procesos() {
     for (int i = 0; i < list_size(procesos_a_desuspender); i++) {
         t_pcb* pcb = list_get(procesos_a_desuspender, i);
         if (consultar_espacio_memoria(pcb)) {
-            // Sacar de su cola original
+            estado_proceso estado_anterior = pcb->estado;
+
             if (pcb->estado == SUSP_BLOCK) {
                 pthread_mutex_lock(&mutex_cola_susp_block);
                 list_remove_element(cola_susp_block, pcb);
@@ -332,13 +645,11 @@ void intentar_desuspender_procesos() {
                 pthread_mutex_unlock(&mutex_cola_susp_ready);
             }
 
-            pcb->estado = READY;
-            pthread_mutex_lock(&mutex_cola_ready);
-            queue_push(cola_ready, pcb);
-            pthread_mutex_unlock(&mutex_cola_ready);
+            encolar_en_ready_por_algoritmo(pcb);
 
-            char* estado_anterior = (pcb->estado == SUSP_BLOCK) ? "SUSP_BLOCK" : "SUSP_READY";
-            log_info(logger, "## (%d) Pasa del estado %s al estado READY", pcb->pid, estado_anterior);
+            const char* nombre_estado =
+                (estado_anterior == SUSP_BLOCK) ? "SUSP_BLOCK" : "SUSP_READY";
+            log_info(logger, "## (%d) Pasa del estado %s al estado READY", pcb->pid, nombre_estado);
         }
     }
 
