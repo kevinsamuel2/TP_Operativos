@@ -59,6 +59,7 @@ static void quitar_de_exec(t_pcb* pcb);
 static void manejar_fin_rafaga(t_pcb* pcb, bool bloqueo, bool finalizo);
 static int enviar_proceso_a_cpu(t_pcb* pcb);
 static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo);
+static char* recibir_string_de_cpu(int socket_cpu);
 static int crear_proceso_en_memoria(uint32_t pid, const char* path_instrucciones);
 int main(int argc, char* argv[]) {
     validar_argumentos(argc, argv);
@@ -613,6 +614,29 @@ static int enviar_proceso_a_cpu(t_pcb* pcb) {
     return 0;
 }
 
+static char* recibir_string_de_cpu(int socket_cpu) {
+    uint32_t longitud = 0;
+
+    if (recv(socket_cpu, &longitud, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+        return NULL;
+    }
+
+    char* texto = malloc(longitud + 1);
+    if (texto == NULL) {
+        return NULL;
+    }
+
+    if (longitud > 0) {
+        if (recv(socket_cpu, texto, longitud, MSG_WAITALL) <= 0) {
+            free(texto);
+            return NULL;
+        }
+    }
+
+    texto[longitud] = '\0';
+    return texto;
+}
+
 static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo) {
     if (pcb == NULL || bloqueo == NULL || finalizo == NULL) {
         return -1;
@@ -662,28 +686,28 @@ static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo) {
     }
 
     if (operacion == OP_CPU_SYSCALL) {
-        uint32_t longitud_opcode = 0;
+        char* nombre_syscall = recibir_string_de_cpu(socket_cpu);
+        char* arg1 = recibir_string_de_cpu(socket_cpu);
+        char* arg2 = recibir_string_de_cpu(socket_cpu);
 
-        if (recv(socket_cpu, &longitud_opcode, sizeof(uint32_t), MSG_WAITALL) <= 0) {
-            return -1;
-        }
-
-        char* nombre_syscall = malloc(longitud_opcode + 1);
-        if (nombre_syscall == NULL) {
-            return -1;
-        }
-
-        if (longitud_opcode > 0 &&
-            recv(socket_cpu, nombre_syscall, longitud_opcode, MSG_WAITALL) <= 0) {
+        if (nombre_syscall == NULL || arg1 == NULL || arg2 == NULL) {
             free(nombre_syscall);
+            free(arg1);
+            free(arg2);
             return -1;
         }
-
-        nombre_syscall[longitud_opcode] = '\0';
 
         log_info(logger, "## (%d) - Solicitó syscall: %s", pcb->pid, nombre_syscall);
 
+        if (strlen(arg1) > 0 && strlen(arg2) > 0) {
+            log_info(logger, "Syscall %s recibida con parametros: %s %s", nombre_syscall, arg1, arg2);
+        } else if (strlen(arg1) > 0) {
+            log_info(logger, "Syscall %s recibida con parametro: %s", nombre_syscall, arg1);
+        }
+
         free(nombre_syscall);
+        free(arg1);
+        free(arg2);
 
         *finalizo = false;
         *bloqueo = true;

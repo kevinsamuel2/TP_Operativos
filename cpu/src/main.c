@@ -11,6 +11,7 @@ int socket_kernel_memory = -1;
 static int recibir_uint32(int socket, uint32_t* valor);
 static int enviar_resultado_a_scheduler(int operacion, uint32_t pid, uint32_t pc);
 static int enviar_syscall_a_scheduler(uint32_t pid, uint32_t pc, t_instruccion_decodificada instruccion);
+static int enviar_string_a_scheduler(const char* texto);
 
 int main(int argc, char* argv[])
 {
@@ -280,6 +281,29 @@ static int enviar_resultado_a_scheduler(int operacion, uint32_t pid, uint32_t pc
     return 0;
 }
 
+static int enviar_string_a_scheduler(const char* texto)
+{
+    uint32_t longitud = 0;
+
+    if (texto != NULL)
+    {
+        longitud = strlen(texto);
+    }
+
+    if (send(socket_kernel_scheduler, &longitud, sizeof(uint32_t), 0) <= 0)
+    {
+        return -1;
+    }
+
+    if (longitud > 0 &&
+        send(socket_kernel_scheduler, texto, longitud, 0) <= 0)
+    {
+        return -1;
+    }
+
+    return 0;
+}
+
 static int enviar_syscall_a_scheduler(uint32_t pid, uint32_t pc, t_instruccion_decodificada instruccion)
 {
     int operacion = OP_CPU_SYSCALL;
@@ -299,15 +323,17 @@ static int enviar_syscall_a_scheduler(uint32_t pid, uint32_t pc, t_instruccion_d
         return -1;
     }
 
-    uint32_t longitud_opcode = strlen(instruccion.opcode);
-
-    if (send(socket_kernel_scheduler, &longitud_opcode, sizeof(uint32_t), 0) <= 0)
+    if (enviar_string_a_scheduler(instruccion.opcode) != 0)
     {
         return -1;
     }
 
-    if (longitud_opcode > 0 &&
-        send(socket_kernel_scheduler, instruccion.opcode, longitud_opcode, 0) <= 0)
+    if (enviar_string_a_scheduler(instruccion.arg1) != 0)
+    {
+        return -1;
+    }
+
+    if (enviar_string_a_scheduler(instruccion.arg2) != 0)
     {
         return -1;
     }

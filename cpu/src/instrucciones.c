@@ -99,15 +99,22 @@ t_resultado_instruccion ejecutar_instruccion(t_registros_cpu* registros, t_instr
         return RES_CONTINUAR;
 
     case INST_SET:
+{
+    uint32_t valor = (uint32_t)strtoul(instruccion.arg2, NULL, 10);
+
+    if (!setear_registro(registros, instruccion.arg1, valor))
     {
-        uint32_t valor = (uint32_t)strtoul(instruccion.arg2, NULL, 10);
-        if (!setear_registro(registros, instruccion.arg1, valor))
-        {
-            log_error(logger, "Registro invalido en SET: %s", instruccion.arg1);
-            return RES_ERROR;
-        }
-        return RES_CONTINUAR;
+        log_error(logger, "Registro invalido en SET: %s", instruccion.arg1);
+        return RES_ERROR;
     }
+
+    if (strcmp(instruccion.arg1, "PC") == 0)
+    {
+        *pc_modificado = true;
+    }
+
+    return RES_CONTINUAR;
+}
 
     case INST_SUM:
     {
