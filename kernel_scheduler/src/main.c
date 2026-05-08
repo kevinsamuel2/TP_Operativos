@@ -34,6 +34,10 @@ pthread_mutex_t mutex_cola_exec;
 sem_t sem_procesos_new;
 sem_t sem_procesos_ready;
 sem_t sem_grado_multiprogramacion;
+typedef struct {
+    t_pcb* pcb;
+    uint32_t tiempo_ms;
+} t_sleep_args;
 
 static int cargar_configuracion(char* config_path);
 static void inicializar_logger(void);
@@ -61,6 +65,8 @@ static int enviar_proceso_a_cpu(t_pcb* pcb);
 static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo);
 static char* recibir_string_de_cpu(int socket_cpu);
 static int crear_proceso_en_memoria(uint32_t pid, const char* path_instrucciones);
+static void manejar_syscall(t_pcb* pcb, const char* nombre_syscall, const char* arg1, const char* arg2, bool* bloqueo, bool* finalizo);
+static void* hilo_sleep(void* arg);
 int main(int argc, char* argv[]) {
     validar_argumentos(argc, argv);
     inicializar_sistema(argv[1], argv[2]);
@@ -587,8 +593,14 @@ static int enviar_proceso_a_cpu(t_pcb* pcb) {
         return -1;
     }
 
-    sem_wait(&sem_cpu_conectada);
+    pthread_mutex_lock(&mutex_socket_cpu);
+    bool hay_cpu_conectada = socket_cpu_dispatch >= 0;
+    pthread_mutex_unlock(&mutex_socket_cpu);
 
+    if (!hay_cpu_conectada) {
+    sem_wait(&sem_cpu_conectada);
+    }
+    
     pthread_mutex_lock(&mutex_socket_cpu);
     int socket_cpu = socket_cpu_dispatch;
     pthread_mutex_unlock(&mutex_socket_cpu);
@@ -705,17 +717,78 @@ static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo) {
             log_info(logger, "Syscall %s recibida con parametro: %s", nombre_syscall, arg1);
         }
 
+        manejar_syscall(pcb, nombre_syscall, arg1, arg2, bloqueo, finalizo);
+
         free(nombre_syscall);
         free(arg1);
         free(arg2);
 
-        *finalizo = false;
-        *bloqueo = true;
         return 0;
     }
 
     log_error(logger, "Operacion desconocida recibida desde CPU: %d", operacion);
     return -1;
+}
+
+static void manejar_syscall(t_pcb* pcb, const char* nombre_syscall, const char* arg1, const char* arg2, bool* bloqueo, bool* finalizo) {
+    *finalizo = false;
+    *bloqueo = true;
+
+    if (strcmp(nombre_syscall, "SLEEP") == 0) {
+        uint32_t tiempo_ms = (uint32_t)strtoul(arg1, NULL, 10);
+
+        t_sleep_args* args = malloc(sizeof(t_sleep_args));
+        if (args == NULL) {
+            log_error(logger, "No se pudo reservar memoria para SLEEP");
+            return;
+        }
+
+        args->pcb = pcb;
+        args->tiempo_ms = tiempo_ms;
+
+        pthread_t hilo;
+        pthread_attr_t attr;
+
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+
+        if (pthread_create(&hilo, &attr, hilo_sleep, args) != 0) {
+            log_error(logger, "No se pudo crear hilo de SLEEP para PID %d", pcb->pid);
+            free(args);
+        }
+
+        pthread_attr_destroy(&attr);
+        return;
+    }
+
+    (void)arg2;
+}
+
+static void* hilo_sleep(void* arg) {
+    t_sleep_args* args = (t_sleep_args*)arg;
+
+    t_pcb* pcb = args->pcb;
+    uint32_t tiempo_ms = args->tiempo_ms;
+
+    free(args);
+
+    usleep(tiempo_ms * 1000);
+
+    pthread_mutex_lock(&mutex_cola_block);
+
+    bool estaba_en_block = list_remove_element(cola_block, pcb);
+
+    pthread_mutex_unlock(&mutex_cola_block);
+
+    if (!estaba_en_block) {
+        return NULL;
+    }
+
+    encolar_en_ready_por_algoritmo(pcb);
+
+    log_info(logger, "## (%d) finalizó IO y pasa a READY", pcb->pid);
+
+    return NULL;
 }
 
 static void liberar_recursos(void) {
