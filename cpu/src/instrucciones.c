@@ -176,8 +176,8 @@ t_resultado_instruccion ejecutar_instruccion(t_registros_cpu* registros, t_instr
         return RES_SYSCALL;
 
     case INST_PENDIENTE_MEMORIA:
-        log_error(logger, "Instruccion pendiente de checkpoint 3: %s", instruccion.opcode);
-        return RES_ERROR;
+    log_error(logger, "La instruccion requiere acceso a memoria: %s", instruccion.opcode);
+    return RES_ERROR;
 
     case INST_DESCONOCIDA:
     default:

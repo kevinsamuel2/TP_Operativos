@@ -49,6 +49,8 @@ extern int socket_kernel_memory;
 
 int conectar_a_kernel_scheduler(void);
 int conectar_a_kernel_memory(void);
+
+void esperar_procesos_del_scheduler(t_registros_cpu* registros);
 void liberar_recursos_cpu(void);
 
 #endif

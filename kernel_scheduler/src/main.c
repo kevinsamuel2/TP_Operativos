@@ -8,6 +8,9 @@
 static t_log* logger;
 static t_config_kernel* config_kernel;
 static int socket_kernel_memory = -1;
+static int socket_cpu_dispatch = -1;
+static pthread_mutex_t mutex_socket_cpu;
+static sem_t sem_cpu_conectada;
 
 // Colas globales
 t_list* cola_block;
@@ -43,7 +46,7 @@ static void inicializar_sistema(char* config_path, char* proceso_inicial);
 static void crear_procesos_iniciales(const char* spec);
 static bool solo_digitos(const char* s);
 static void encolar_en_ready_por_algoritmo(t_pcb* pcb);
-static void conectar_e_iniciar_servidor(void);
+static void conectar_e_iniciar_servidor(char* proceso_inicial);
 static void inicializar_colas_y_mutex(void);
 static void* hilo_suspension_timeout(void* arg);
 static bool comparar_prioridad_tiempo(void* a, void* b);
@@ -54,10 +57,13 @@ static t_pcb* obtener_siguiente_ready(void);
 static void despachar_a_exec(t_pcb* pcb);
 static void quitar_de_exec(t_pcb* pcb);
 static void manejar_fin_rafaga(t_pcb* pcb, bool bloqueo, bool finalizo);
+static int enviar_proceso_a_cpu(t_pcb* pcb);
+static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo);
+static int crear_proceso_en_memoria(uint32_t pid, const char* path_instrucciones);
 int main(int argc, char* argv[]) {
     validar_argumentos(argc, argv);
     inicializar_sistema(argv[1], argv[2]);
-    conectar_e_iniciar_servidor();
+    conectar_e_iniciar_servidor(argv[2]);
     return EXIT_SUCCESS;
 }
 
@@ -69,14 +75,15 @@ static void validar_argumentos(int argc, char* argv[]) {
 }
 
 static void inicializar_sistema(char* config_path, char* proceso_inicial) {
+    (void)proceso_inicial;
+
     if (cargar_configuracion(config_path) != 0) {
         fprintf(stderr, "Error al cargar el archivo de configuración: %s\n", config_path);
         exit(EXIT_FAILURE);
     }
+
     inicializar_logger();
     inicializar_colas_y_mutex();
-    iniciar_planificadores();
-    crear_procesos_iniciales(proceso_inicial);
 }
 
 static bool solo_digitos(const char* s) {
@@ -89,6 +96,43 @@ static bool solo_digitos(const char* s) {
         }
     }
     return true;
+}
+
+static int crear_proceso_en_memoria(uint32_t pid, const char* path_instrucciones) {
+    if (socket_kernel_memory < 0 || path_instrucciones == NULL) {
+        return -1;
+    }
+
+    int operacion = OP_CREATE_PROCESS;
+    int pid_int = (int)pid;
+    int path_len = strlen(path_instrucciones);
+
+    if (send(socket_kernel_memory, &operacion, sizeof(int), 0) <= 0) {
+        return -1;
+    }
+
+    if (send(socket_kernel_memory, &pid_int, sizeof(int), 0) <= 0) {
+        return -1;
+    }
+
+    if (send(socket_kernel_memory, &path_len, sizeof(int), 0) <= 0) {
+        return -1;
+    }
+
+    if (send(socket_kernel_memory, path_instrucciones, path_len, 0) <= 0) {
+        return -1;
+    }
+
+    int respuesta = 0;
+    if (recv(socket_kernel_memory, &respuesta, sizeof(int), MSG_WAITALL) <= 0) {
+        return -1;
+    }
+
+    if (respuesta != 1) {
+        return -1;
+    }
+
+    return 0;
 }
 
 static void crear_procesos_iniciales(const char* spec) {
@@ -105,54 +149,52 @@ static void crear_procesos_iniciales(const char* spec) {
         if (n > 64) {
             n = 64;
         }
+
         log_info(logger, "Creando %d proceso(s) inicial(es) (argumento numerico)", n);
+
         for (int i = 1; i <= n; i++) {
+            char path_instrucciones[64];
+            snprintf(path_instrucciones, sizeof(path_instrucciones), "proceso%d", i);
+
+            if (crear_proceso_en_memoria((uint32_t)i, path_instrucciones) != 0) {
+                log_error(logger, "No se pudo crear el proceso %d en Kernel Memory", i);
+                continue;
+            }
+
             t_pcb* pcb = calloc(1, sizeof(t_pcb));
             if (pcb == NULL) {
                 log_error(logger, "Sin memoria para PCB inicial");
                 continue;
             }
+
             pcb->pid = (uint32_t)i;
             pcb->prioridad = 1;
             pcb->program_counter = 0;
+
             encolar_en_new(pcb);
         }
+
         return;
     }
 
-    FILE* f = fopen(spec, "r");
-    if (f == NULL) {
-        log_error(logger, "No se pudo abrir archivo de proceso inicial: %s", spec);
+    uint32_t pid = 1;
+
+    if (crear_proceso_en_memoria(pid, spec) != 0) {
+        log_error(logger, "No se pudo crear el proceso inicial en Kernel Memory: %s", spec);
         return;
     }
 
-    char linea[128];
-    int creados = 0;
-    while (fgets(linea, sizeof(linea), f) != NULL) {
-        char* p = linea;
-        while (*p == ' ' || *p == '\t') {
-            p++;
-        }
-        if (*p == '\0' || *p == '\n' || *p == '#') {
-            continue;
-        }
-        unsigned long pid = strtoul(p, NULL, 10);
-        if (pid == 0 || pid > UINT32_MAX) {
-            continue;
-        }
-        t_pcb* pcb = calloc(1, sizeof(t_pcb));
-        if (pcb == NULL) {
-            log_error(logger, "Sin memoria para PCB inicial");
-            continue;
-        }
-        pcb->pid = (uint32_t)pid;
-        pcb->prioridad = 1;
-        pcb->program_counter = 0;
-        encolar_en_new(pcb);
-        creados++;
+    t_pcb* pcb = calloc(1, sizeof(t_pcb));
+    if (pcb == NULL) {
+        log_error(logger, "Sin memoria para PCB inicial");
+        return;
     }
-    fclose(f);
-    log_info(logger, "Procesos iniciales desde archivo: %d PCB(s)", creados);
+
+    pcb->pid = pid;
+    pcb->prioridad = 1;
+    pcb->program_counter = 0;
+
+    encolar_en_new(pcb);
 }
 
 static void inicializar_colas_y_mutex() {
@@ -169,6 +211,7 @@ static void inicializar_colas_y_mutex() {
     pthread_mutex_init(&mutex_cola_ready_fifo, NULL);
     pthread_mutex_init(&mutex_cola_ready_rr, NULL);
     pthread_mutex_init(&mutex_cola_exec, NULL);
+    pthread_mutex_init(&mutex_socket_cpu, NULL);
     pthread_mutex_init(&mutex_cola_block, NULL);
     pthread_mutex_init(&mutex_cola_susp_block, NULL);
     pthread_mutex_init(&mutex_cola_susp_ready, NULL);
@@ -176,6 +219,7 @@ static void inicializar_colas_y_mutex() {
     sem_init(&sem_procesos_new, 0, 0);
     sem_init(&sem_procesos_ready, 0, 0);
     sem_init(&sem_grado_multiprogramacion, 0, config_kernel->grado_multiprogramacion);
+    sem_init(&sem_cpu_conectada, 0, 0);
 }
 static void iniciar_planificadores(void) {
     pthread_t hilo_largo_plazo;
@@ -343,23 +387,38 @@ static void* hilo_planificador_corto_plazo(void* arg) {
 
         despachar_a_exec(pcb);
 
-        if (config_kernel->algoritmo_corto_plazo == FIFO_ALG) {
-            usleep(200 * 1000);
-            manejar_fin_rafaga(pcb, false, true);
-        } else {
-            usleep(config_kernel->rr_quantum_ms * 1000);
-            manejar_fin_rafaga(pcb, false, false);
+        if (enviar_proceso_a_cpu(pcb) != 0) {
+            log_error(logger, "No se pudo enviar el proceso %d a CPU", pcb->pid);
+            quitar_de_exec(pcb);
+            encolar_en_ready_por_algoritmo(pcb);
+            continue;
         }
+
+        bool bloqueo = false;
+        bool finalizo = false;
+
+        if (recibir_respuesta_cpu(pcb, &bloqueo, &finalizo) != 0) {
+            log_error(logger, "No se pudo recibir respuesta de CPU para el proceso %d", pcb->pid);
+            quitar_de_exec(pcb);
+            encolar_en_ready_por_algoritmo(pcb);
+            continue;
+        }
+
+        manejar_fin_rafaga(pcb, bloqueo, finalizo);
     }
 
     return NULL;
 }
-static void conectar_e_iniciar_servidor(void) {
+
+static void conectar_e_iniciar_servidor(char* proceso_inicial) {
     if (conectar_a_memoria() != 0) {
         log_error(logger, "Error al conectar con Kernel Memory");
         liberar_recursos();
         exit(EXIT_FAILURE);
     }
+
+    iniciar_planificadores();
+    crear_procesos_iniciales(proceso_inicial);
     iniciar_servidor();
 }
 
@@ -475,18 +534,31 @@ static void* manejar_cliente(void* arg) {
 
     int operacion;
     ssize_t bytes_recibidos = recv(socket_cliente, &operacion, sizeof(operacion), 0);
+
     if (bytes_recibidos == sizeof(operacion)) {
         if (operacion == OP_HANDSHAKE_CPU) {
             int id_cpu;
             bytes_recibidos = recv(socket_cliente, &id_cpu, sizeof(id_cpu), 0);
+
             if (bytes_recibidos == sizeof(id_cpu)) {
                 log_info(logger, "## CPU %d Conectada", id_cpu);
+
+                pthread_mutex_lock(&mutex_socket_cpu);
+                socket_cpu_dispatch = socket_cliente;
+                pthread_mutex_unlock(&mutex_socket_cpu);
+
+                sem_post(&sem_cpu_conectada);
+
+                return NULL;
             }
+
         } else if (operacion == OP_HANDSHAKE_IO) {
             int32_t longitud_tipo;
             bytes_recibidos = recv(socket_cliente, &longitud_tipo, sizeof(longitud_tipo), 0);
+
             if (bytes_recibidos == sizeof(longitud_tipo) && longitud_tipo > 0) {
                 char* tipo_io = malloc(longitud_tipo + 1);
+
                 if (tipo_io != NULL) {
                     if (recv(socket_cliente, tipo_io, longitud_tipo, 0) == longitud_tipo) {
                         tipo_io[longitud_tipo] = '\0';
@@ -494,6 +566,7 @@ static void* manejar_cliente(void* arg) {
                     } else {
                         log_error(logger, "Error al recibir tipo de IO");
                     }
+
                     free(tipo_io);
                 } else {
                     log_error(logger, "Error al reservar memoria para tipo IO");
@@ -508,11 +581,129 @@ static void* manejar_cliente(void* arg) {
     return NULL;
 }
 
+static int enviar_proceso_a_cpu(t_pcb* pcb) {
+    if (pcb == NULL) {
+        return -1;
+    }
+
+    sem_wait(&sem_cpu_conectada);
+
+    pthread_mutex_lock(&mutex_socket_cpu);
+    int socket_cpu = socket_cpu_dispatch;
+    pthread_mutex_unlock(&mutex_socket_cpu);
+
+    if (socket_cpu < 0) {
+        return -1;
+    }
+
+    int operacion = OP_DISPATCH_PROCESS;
+
+    if (send(socket_cpu, &operacion, sizeof(int), 0) <= 0) {
+        return -1;
+    }
+
+    if (send(socket_cpu, &pcb->pid, sizeof(uint32_t), 0) <= 0) {
+        return -1;
+    }
+
+    if (send(socket_cpu, &pcb->program_counter, sizeof(uint32_t), 0) <= 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
+static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo) {
+    if (pcb == NULL || bloqueo == NULL || finalizo == NULL) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&mutex_socket_cpu);
+    int socket_cpu = socket_cpu_dispatch;
+    pthread_mutex_unlock(&mutex_socket_cpu);
+
+    if (socket_cpu < 0) {
+        return -1;
+    }
+
+    int operacion = 0;
+    uint32_t pid = 0;
+    uint32_t pc = 0;
+
+    if (recv(socket_cpu, &operacion, sizeof(int), MSG_WAITALL) <= 0) {
+        return -1;
+    }
+
+    if (recv(socket_cpu, &pid, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+        return -1;
+    }
+
+    if (recv(socket_cpu, &pc, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+        return -1;
+    }
+
+    pcb->program_counter = pc;
+
+    if (pid != pcb->pid) {
+        log_error(logger, "Respuesta de CPU con PID inesperado: %d", pid);
+        return -1;
+    }
+
+    if (operacion == OP_CPU_FINISHED) {
+        *finalizo = true;
+        *bloqueo = false;
+        return 0;
+    }
+
+    if (operacion == OP_CPU_ERROR) {
+        *finalizo = true;
+        *bloqueo = false;
+        return 0;
+    }
+
+    if (operacion == OP_CPU_SYSCALL) {
+        uint32_t longitud_opcode = 0;
+
+        if (recv(socket_cpu, &longitud_opcode, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+            return -1;
+        }
+
+        char* nombre_syscall = malloc(longitud_opcode + 1);
+        if (nombre_syscall == NULL) {
+            return -1;
+        }
+
+        if (longitud_opcode > 0 &&
+            recv(socket_cpu, nombre_syscall, longitud_opcode, MSG_WAITALL) <= 0) {
+            free(nombre_syscall);
+            return -1;
+        }
+
+        nombre_syscall[longitud_opcode] = '\0';
+
+        log_info(logger, "## (%d) - Solicitó syscall: %s", pcb->pid, nombre_syscall);
+
+        free(nombre_syscall);
+
+        *finalizo = false;
+        *bloqueo = true;
+        return 0;
+    }
+
+    log_error(logger, "Operacion desconocida recibida desde CPU: %d", operacion);
+    return -1;
+}
+
 static void liberar_recursos(void) {
     if (socket_kernel_memory >= 0) {
         close(socket_kernel_memory);
         socket_kernel_memory = -1;
     }
+
+    if (socket_cpu_dispatch >= 0) {
+    close(socket_cpu_dispatch);
+    socket_cpu_dispatch = -1;
+}
 
     if (logger != NULL) {
         log_destroy(logger);
@@ -546,10 +737,12 @@ static void liberar_recursos(void) {
     pthread_mutex_destroy(&mutex_cola_ready_fifo);
     pthread_mutex_destroy(&mutex_cola_ready_rr);
     pthread_mutex_destroy(&mutex_cola_exec);
+    pthread_mutex_destroy(&mutex_socket_cpu);
 
     sem_destroy(&sem_procesos_new);
     sem_destroy(&sem_procesos_ready);
     sem_destroy(&sem_grado_multiprogramacion);
+    sem_destroy(&sem_cpu_conectada);
 }
 
 // Funciones auxiliares

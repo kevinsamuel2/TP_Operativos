@@ -12,6 +12,10 @@ typedef enum
     CICLO_ERROR
 } t_resultado_ciclo;
 
-t_resultado_ciclo ejecutar_ciclo_instruccion(uint32_t pid, t_registros_cpu* registros);
+t_resultado_ciclo ejecutar_ciclo_instruccion(
+    uint32_t pid,
+    t_registros_cpu* registros,
+    t_instruccion_decodificada* instruccion_salida
+);
 
 #endif

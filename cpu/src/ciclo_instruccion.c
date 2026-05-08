@@ -1,6 +1,10 @@
 #include "ciclo_instruccion.h"
 
-t_resultado_ciclo ejecutar_ciclo_instruccion(uint32_t pid, t_registros_cpu* registros)
+t_resultado_ciclo ejecutar_ciclo_instruccion(
+    uint32_t pid,
+    t_registros_cpu* registros,
+    t_instruccion_decodificada* instruccion_salida
+)
 {
     if (registros == NULL)
     {
@@ -21,12 +25,23 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(uint32_t pid, t_registros_cpu* regi
 
         t_instruccion_decodificada instruccion = decodificar_instruccion(texto_instruccion);
 
+        if (instruccion_salida != NULL)
+        {
+            *instruccion_salida = instruccion;
+        }
+
         if (strlen(instruccion.arg1) > 0 && strlen(instruccion.arg2) > 0)
+        {
             log_info(logger, "## PID: %u - Ejecutando: %s - %s %s", pid, instruccion.opcode, instruccion.arg1, instruccion.arg2);
+        }
         else if (strlen(instruccion.arg1) > 0)
+        {
             log_info(logger, "## PID: %u - Ejecutando: %s - %s", pid, instruccion.opcode, instruccion.arg1);
+        }
         else
+        {
             log_info(logger, "## PID: %u - Ejecutando: %s", pid, instruccion.opcode);
+        }
 
         bool pc_modificado = false;
         t_resultado_instruccion resultado = ejecutar_instruccion(registros, instruccion, &pc_modificado);

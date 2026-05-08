@@ -1,12 +1,16 @@
 #include "cpu.h"
-#include "../../utils/src/utils/handshakes.h"
-#include "../../utils/src/utils/hello.h"
+#include "instrucciones.h"
+#include "ciclo_instruccion.h"
 
 // Variables globales
 t_log* logger;
 t_config_cpu* config_cpu;
 int socket_kernel_scheduler = -1;
 int socket_kernel_memory = -1;
+
+static int recibir_uint32(int socket, uint32_t* valor);
+static int enviar_resultado_a_scheduler(int operacion, uint32_t pid, uint32_t pc);
+static int enviar_syscall_a_scheduler(uint32_t pid, uint32_t pc, t_instruccion_decodificada instruccion);
 
 int main(int argc, char* argv[])
 {
@@ -49,16 +53,12 @@ int main(int argc, char* argv[])
     {
         fprintf(stderr, "Error al crear el logger\n");
         config_destroy(config);
+        liberar_recursos_cpu();
         return EXIT_FAILURE;
     }
 
-    log_info(logger, "=== INICIANDO MODULO CPU ===");
-    log_info(logger, "Archivo de configuración: %s", config_path);
-    log_info(logger, "Identificador CPU: %s", config_cpu->id_cpu);
-    log_info(logger, "IP Kernel Scheduler: %s", config_cpu->ip_kernel_scheduler);
-    log_info(logger, "Puerto Kernel Scheduler: %s", config_cpu->puerto_kernel_scheduler);
-    log_info(logger, "IP Kernel Memory: %s", config_cpu->ip_kernel_memory);
-    log_info(logger, "Puerto Kernel Memory: %s", config_cpu->puerto_kernel_memory);
+    log_info(logger, "CPU iniciada");
+    log_info(logger, "ID CPU: %s", config_cpu->id_cpu);
 
     if (conectar_a_kernel_scheduler() != 0)
     {
@@ -78,20 +78,10 @@ int main(int argc, char* argv[])
 
     t_registros_cpu registros;
     inicializar_registros(&registros);
-    log_info(logger, "Registros inicializados en cero");
 
-    /*
-     * IMPORTANTE:
-     * No arrancamos automaticamente ejecutar_ciclo_instruccion()
-     * porque el Scheduler de ustedes todavia no hace dispatch real de procesos a CPU.
-     *
-     * Cuando tengan esa parte, el flujo va a ser algo asi:
-     *
-     * uint32_t pid = ... // recibido desde Kernel Scheduler
-     * t_resultado_ciclo resultado = ejecutar_ciclo_instruccion(pid, &registros);
-     */
+    log_info(logger, "Registros inicializados");
 
-    log_info(logger, "CPU lista para checkpoint 2: fetch/decode/execute preparados");
+    esperar_procesos_del_scheduler(&registros);
 
     config_destroy(config);
     liberar_recursos_cpu();
@@ -148,7 +138,7 @@ int conectar_a_kernel_scheduler(void)
         return -1;
     }
 
-    log_info(logger, "Handshake enviado a Kernel Scheduler con ID CPU: %d", id_cpu_num);
+    log_info(logger, "CPU identificada ante Kernel Scheduler: %d", id_cpu_num);
     return 0;
 }
 
@@ -192,7 +182,136 @@ int conectar_a_kernel_memory(void)
         return -1;
     }
 
-    log_info(logger, "Handshake enviado a Kernel Memory");
+    log_info(logger, "CPU identificada ante Kernel Memory");
+    return 0;
+}
+
+void esperar_procesos_del_scheduler(t_registros_cpu* registros)
+{
+    if (registros == NULL)
+    {
+        return;
+    }
+
+    while (1)
+    {
+        int operacion = 0;
+        ssize_t recibidos = recv(socket_kernel_scheduler, &operacion, sizeof(int), MSG_WAITALL);
+
+        if (recibidos <= 0)
+        {
+            log_info(logger, "Conexion con Kernel Scheduler finalizada");
+            return;
+        }
+
+        if (operacion != OP_DISPATCH_PROCESS)
+        {
+            log_error(logger, "Operacion desconocida desde Kernel Scheduler: %d", operacion);
+            continue;
+        }
+
+        uint32_t pid = 0;
+        uint32_t pc = 0;
+
+        if (recibir_uint32(socket_kernel_scheduler, &pid) != 0 ||
+            recibir_uint32(socket_kernel_scheduler, &pc) != 0)
+        {
+            log_error(logger, "Error recibiendo proceso desde Kernel Scheduler");
+            return;
+        }
+
+        registros->pc = pc;
+
+        log_info(logger, "Proceso recibido - PID: %u - PC: %u", pid, registros->pc);
+
+        t_instruccion_decodificada instruccion;
+        memset(&instruccion, 0, sizeof(t_instruccion_decodificada));
+
+        t_resultado_ciclo resultado = ejecutar_ciclo_instruccion(pid, registros, &instruccion);
+
+        if (resultado == CICLO_FIN_PROCESO)
+        {
+            enviar_resultado_a_scheduler(OP_CPU_FINISHED, pid, registros->pc);
+        }
+        else if (resultado == CICLO_SYSCALL)
+        {
+            enviar_syscall_a_scheduler(pid, registros->pc, instruccion);
+        }
+        else
+        {
+            enviar_resultado_a_scheduler(OP_CPU_ERROR, pid, registros->pc);
+        }
+    }
+}
+
+static int recibir_uint32(int socket, uint32_t* valor)
+{
+    if (valor == NULL)
+    {
+        return -1;
+    }
+
+    ssize_t recibidos = recv(socket, valor, sizeof(uint32_t), MSG_WAITALL);
+    if (recibidos != sizeof(uint32_t))
+    {
+        return -1;
+    }
+
+    return 0;
+}
+
+static int enviar_resultado_a_scheduler(int operacion, uint32_t pid, uint32_t pc)
+{
+    if (send(socket_kernel_scheduler, &operacion, sizeof(int), 0) <= 0)
+    {
+        return -1;
+    }
+
+    if (send(socket_kernel_scheduler, &pid, sizeof(uint32_t), 0) <= 0)
+    {
+        return -1;
+    }
+
+    if (send(socket_kernel_scheduler, &pc, sizeof(uint32_t), 0) <= 0)
+    {
+        return -1;
+    }
+
+    return 0;
+}
+
+static int enviar_syscall_a_scheduler(uint32_t pid, uint32_t pc, t_instruccion_decodificada instruccion)
+{
+    int operacion = OP_CPU_SYSCALL;
+
+    if (send(socket_kernel_scheduler, &operacion, sizeof(int), 0) <= 0)
+    {
+        return -1;
+    }
+
+    if (send(socket_kernel_scheduler, &pid, sizeof(uint32_t), 0) <= 0)
+    {
+        return -1;
+    }
+
+    if (send(socket_kernel_scheduler, &pc, sizeof(uint32_t), 0) <= 0)
+    {
+        return -1;
+    }
+
+    uint32_t longitud_opcode = strlen(instruccion.opcode);
+
+    if (send(socket_kernel_scheduler, &longitud_opcode, sizeof(uint32_t), 0) <= 0)
+    {
+        return -1;
+    }
+
+    if (longitud_opcode > 0 &&
+        send(socket_kernel_scheduler, instruccion.opcode, longitud_opcode, 0) <= 0)
+    {
+        return -1;
+    }
+
     return 0;
 }
 
