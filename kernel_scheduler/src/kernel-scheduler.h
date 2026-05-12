@@ -47,6 +47,14 @@ typedef struct {
     time_t tiempo_llegada_ready;
 } t_pcb;
 
+//Estructura de los mutex de kernel
+typedef struct {
+    char nombre[64];
+    bool tomado;
+    uint32_t pid_duenio;
+    t_queue* cola_bloqueados;
+} t_mutex_kernel;
+
 // Estructura de configuración
 typedef struct {
     char* log_level;
