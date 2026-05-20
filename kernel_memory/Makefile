@@ -15,7 +15,7 @@ endef
 ################################################################################
 
 # Project name
-NAME := $(notdir $(abspath .))
+NAME=$(shell pwd | xargs -I{} basename "{}")
 
 # Set compiler and archiver options
 CC=gcc
