@@ -5,9 +5,6 @@ LIBS=utils commons pthread readline m
 SHARED_LIBPATHS=
 STATIC_LIBPATHS=../utils
 
-# Headers de utils/tcp_* (relativo a este módulo)
-IDIRS += ../utils/tcp_server
-
 # Compiler flags
 CDEBUG=-g -Wall -DDEBUG -fdiagnostics-color=always
 CRELEASE=-O3 -Wall -DNDEBUG
