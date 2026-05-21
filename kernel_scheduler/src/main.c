@@ -32,6 +32,7 @@ t_queue* cola_ready;
 t_queue* cola_new;
 t_queue* cola_ready_fifo;
 t_queue* cola_ready_rr;
+t_queue** colas_ready_cmn;
 t_list* cola_exec;
 // Mutex para colas
 pthread_mutex_t mutex_cola_block;
@@ -41,6 +42,7 @@ pthread_mutex_t mutex_cola_ready;
 pthread_mutex_t mutex_cola_new;
 pthread_mutex_t mutex_cola_ready_fifo;
 pthread_mutex_t mutex_cola_ready_rr;
+pthread_mutex_t* mutex_colas_ready_cmn;
 pthread_mutex_t mutex_cola_exec;
 
 sem_t sem_procesos_new;
@@ -62,6 +64,11 @@ typedef struct {
 } t_stdin_args;
 
 static int cargar_configuracion(char* config_path);
+static t_planification_algorithm parsear_planification_algorithm(const char* valor);
+static int parsear_queues_algorithms(const char* raw, t_algoritmo_cola** algoritmos, uint32_t* cantidad);
+static void inicializar_colas_cmn(void);
+static void destruir_colas_cmn(void);
+static bool prioridad_en_rango(uint32_t prioridad);
 static void inicializar_logger(void);
 static int conectar_a_memoria(void);
 static void iniciar_servidor(void);
@@ -126,6 +133,10 @@ static void inicializar_sistema(char* config_path, char* proceso_inicial) {
     }
 
     inicializar_logger();
+    log_info(logger, "Algoritmo de planificacion: %s",
+             config_kernel->planification_algorithm == PLAN_FIFO ? "FIFO"
+             : config_kernel->planification_algorithm == PLAN_RR ? "RR"
+                                                                 : "CMN");
     inicializar_colas_y_mutex();
 }
 
@@ -248,6 +259,11 @@ static void inicializar_colas_y_mutex() {
     cola_new = queue_create();
     cola_ready_fifo = queue_create();
     cola_ready_rr = queue_create();
+    colas_ready_cmn = NULL;
+    mutex_colas_ready_cmn = NULL;
+    if (config_kernel->planification_algorithm == PLAN_CMN) {
+        inicializar_colas_cmn();
+    }
     cola_exec = list_create();
 
     pthread_mutex_init(&mutex_cola_new, NULL);
@@ -286,6 +302,10 @@ static void iniciar_planificadores(void) {
     lista_mutex_kernel = list_create();
     pthread_mutex_init(&mutex_lista_mutex_kernel, NULL);
 }
+static bool prioridad_en_rango(uint32_t prioridad) {
+    return config_kernel != NULL && prioridad < config_kernel->cantidad_colas;
+}
+
 static void encolar_en_ready_por_algoritmo(t_pcb* pcb) {
     if (pcb == NULL) {
         return;
@@ -294,15 +314,30 @@ static void encolar_en_ready_por_algoritmo(t_pcb* pcb) {
     pcb->estado = READY;
     pcb->tiempo_llegada_ready = time(NULL);
 
-    if (config_kernel->algoritmo_corto_plazo == FIFO_ALG) {
+    if (config_kernel->planification_algorithm == PLAN_FIFO) {
         pthread_mutex_lock(&mutex_cola_ready_fifo);
         queue_push(cola_ready_fifo, pcb);
         pthread_mutex_unlock(&mutex_cola_ready_fifo);
-    } else {
-        pcb->quantum_restante = config_kernel->rr_quantum_ms;
+    } else if (config_kernel->planification_algorithm == PLAN_RR) {
+        pcb->quantum_restante = config_kernel->rr_quantum;
         pthread_mutex_lock(&mutex_cola_ready_rr);
         queue_push(cola_ready_rr, pcb);
         pthread_mutex_unlock(&mutex_cola_ready_rr);
+    } else {
+        if (!prioridad_en_rango(pcb->prioridad)) {
+            log_error(logger,
+                      "Proceso %d con prioridad %u fuera de rango (colas CMN: %u)",
+                      pcb->pid, pcb->prioridad, config_kernel->cantidad_colas);
+            return;
+        }
+
+        if (config_kernel->algoritmos_por_cola[pcb->prioridad] == COLA_RR) {
+            pcb->quantum_restante = config_kernel->rr_quantum;
+        }
+
+        pthread_mutex_lock(&mutex_colas_ready_cmn[pcb->prioridad]);
+        queue_push(colas_ready_cmn[pcb->prioridad], pcb);
+        pthread_mutex_unlock(&mutex_colas_ready_cmn[pcb->prioridad]);
     }
 
     sem_post(&sem_procesos_ready);
@@ -349,18 +384,29 @@ static void* hilo_planificador_largo_plazo(void* arg) {
 static t_pcb* obtener_siguiente_ready(void) {
     t_pcb* pcb = NULL;
 
-    if (config_kernel->algoritmo_corto_plazo == FIFO_ALG) {
+    if (config_kernel->planification_algorithm == PLAN_FIFO) {
         pthread_mutex_lock(&mutex_cola_ready_fifo);
         if (!queue_is_empty(cola_ready_fifo)) {
             pcb = queue_pop(cola_ready_fifo);
         }
         pthread_mutex_unlock(&mutex_cola_ready_fifo);
-    } else {
+    } else if (config_kernel->planification_algorithm == PLAN_RR) {
         pthread_mutex_lock(&mutex_cola_ready_rr);
         if (!queue_is_empty(cola_ready_rr)) {
             pcb = queue_pop(cola_ready_rr);
         }
         pthread_mutex_unlock(&mutex_cola_ready_rr);
+    } else {
+        for (uint32_t nivel = 0; nivel < config_kernel->cantidad_colas; nivel++) {
+            pthread_mutex_lock(&mutex_colas_ready_cmn[nivel]);
+            if (!queue_is_empty(colas_ready_cmn[nivel])) {
+                pcb = queue_pop(colas_ready_cmn[nivel]);
+            }
+            pthread_mutex_unlock(&mutex_colas_ready_cmn[nivel]);
+            if (pcb != NULL) {
+                break;
+            }
+        }
     }
 
     return pcb;
@@ -461,13 +507,110 @@ static void conectar_e_iniciar_servidor(char* proceso_inicial) {
     iniciar_servidor();
 }
 
+static t_planification_algorithm parsear_planification_algorithm(const char* valor) {
+    if (valor == NULL) {
+        return PLAN_FIFO;
+    }
+    if (strcmp(valor, "RR") == 0) {
+        return PLAN_RR;
+    }
+    if (strcmp(valor, "CMN") == 0) {
+        return PLAN_CMN;
+    }
+    return PLAN_FIFO;
+}
+
+static int parsear_queues_algorithms(const char* raw, t_algoritmo_cola** algoritmos, uint32_t* cantidad) {
+    if (raw == NULL || algoritmos == NULL || cantidad == NULL) {
+        return -1;
+    }
+
+    char* copia = strdup(raw);
+    if (copia == NULL) {
+        return -1;
+    }
+
+    size_t len = strlen(copia);
+    if (len >= 2 && copia[0] == '[' && copia[len - 1] == ']') {
+        copia[len - 1] = '\0';
+        memmove(copia, copia + 1, len - 1);
+    }
+
+    uint32_t count = 1;
+    for (char* p = copia; *p != '\0'; p++) {
+        if (*p == ',') {
+            count++;
+        }
+    }
+
+    t_algoritmo_cola* lista = calloc(count, sizeof(t_algoritmo_cola));
+    if (lista == NULL) {
+        free(copia);
+        return -1;
+    }
+
+    uint32_t idx = 0;
+    char* token = strtok(copia, ",");
+    while (token != NULL && idx < count) {
+        while (*token == ' ') {
+            token++;
+        }
+        lista[idx] = (strcmp(token, "RR") == 0) ? COLA_RR : COLA_FIFO;
+        idx++;
+        token = strtok(NULL, ",");
+    }
+
+    free(copia);
+
+    if (idx == 0) {
+        free(lista);
+        return -1;
+    }
+
+    *algoritmos = lista;
+    *cantidad = idx;
+    return 0;
+}
+
+static void inicializar_colas_cmn(void) {
+    uint32_t n = config_kernel->cantidad_colas;
+    colas_ready_cmn = calloc(n, sizeof(t_queue*));
+    mutex_colas_ready_cmn = calloc(n, sizeof(pthread_mutex_t));
+    if (colas_ready_cmn == NULL || mutex_colas_ready_cmn == NULL) {
+        fprintf(stderr, "Sin memoria para colas CMN\n");
+        exit(EXIT_FAILURE);
+    }
+
+    for (uint32_t i = 0; i < n; i++) {
+        colas_ready_cmn[i] = queue_create();
+        pthread_mutex_init(&mutex_colas_ready_cmn[i], NULL);
+    }
+}
+
+static void destruir_colas_cmn(void) {
+    if (colas_ready_cmn == NULL || mutex_colas_ready_cmn == NULL || config_kernel == NULL) {
+        return;
+    }
+
+    uint32_t n = config_kernel->cantidad_colas;
+    for (uint32_t i = 0; i < n; i++) {
+        queue_destroy(colas_ready_cmn[i]);
+        pthread_mutex_destroy(&mutex_colas_ready_cmn[i]);
+    }
+
+    free(colas_ready_cmn);
+    free(mutex_colas_ready_cmn);
+    colas_ready_cmn = NULL;
+    mutex_colas_ready_cmn = NULL;
+}
+
 static int cargar_configuracion(char* config_path) {
     t_config* config = config_create(config_path);
     if (config == NULL) {
         return -1;
     }
 
-    config_kernel = malloc(sizeof(t_config_kernel));
+    config_kernel = calloc(1, sizeof(t_config_kernel));
     if (config_kernel == NULL) {
         config_destroy(config);
         return -1;
@@ -477,18 +620,23 @@ static int cargar_configuracion(char* config_path) {
     const char* ip_memoria = config_get_string_value(config, "IP_MEMORIA");
     const char* puerto_memoria = config_get_string_value(config, "PUERTO_MEMORIA");
     const char* puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
+    const char* planification_algorithm = config_get_string_value(config, "PLANIFICATION_ALGORITHM");
+    const char* queues_algorithms = config_get_string_value(config, "QUEUES_ALGORITHMS");
+    const char* queue_preemption = config_get_string_value(config, "QUEUE_PREEMPTION");
     int suspension_timeout = config_get_int_value(config, "SUSPENSION_TIMEOUT");
-    const char* algoritmo_corto_plazo = config_get_string_value(config, "ALGORITMO_CORTO_PLAZO");
-    int rr_quantum_ms = config_has_property(config, "RR_QUANTUM_MS")
-        ? config_get_int_value(config, "RR_QUANTUM_MS")
-        : 1500;
+    int rr_quantum = config_has_property(config, "RR_QUANTUM")
+        ? config_get_int_value(config, "RR_QUANTUM")
+        : (config_has_property(config, "RR_QUANTUM_MS") ? config_get_int_value(config, "RR_QUANTUM_MS")
+                                                        : 1500);
     int grado_multiprogramacion = config_has_property(config, "GRADO_MULTIPROGRAMACION")
         ? config_get_int_value(config, "GRADO_MULTIPROGRAMACION")
         : 2;
 
-    if (log_level == NULL || ip_memoria == NULL || puerto_memoria == NULL || puerto_escucha == NULL) {
+    if (log_level == NULL || ip_memoria == NULL || puerto_memoria == NULL ||
+        puerto_escucha == NULL || planification_algorithm == NULL) {
         config_destroy(config);
         free(config_kernel);
+        config_kernel = NULL;
         return -1;
     }
 
@@ -497,13 +645,29 @@ static int cargar_configuracion(char* config_path) {
     config_kernel->puerto_memoria = strdup(puerto_memoria);
     config_kernel->puerto_escucha = strdup(puerto_escucha);
     config_kernel->suspension_timeout = suspension_timeout;
-    config_kernel->algoritmo_corto_plazo = FIFO_ALG;
-    if (algoritmo_corto_plazo != NULL && strcmp(algoritmo_corto_plazo, "RR") == 0) {
-        config_kernel->algoritmo_corto_plazo = RR_ALG;
-    }
-    config_kernel->rr_quantum_ms = rr_quantum_ms > 0 ? (uint32_t)rr_quantum_ms : 1500;
+    config_kernel->planification_algorithm = parsear_planification_algorithm(planification_algorithm);
+    config_kernel->rr_quantum = rr_quantum > 0 ? (uint32_t)rr_quantum : 1500;
+    config_kernel->queue_preemption =
+        queue_preemption != NULL && strcmp(queue_preemption, "TRUE") == 0;
     config_kernel->grado_multiprogramacion =
         grado_multiprogramacion > 0 ? (uint32_t)grado_multiprogramacion : 2;
+    config_kernel->algoritmos_por_cola = NULL;
+    config_kernel->cantidad_colas = 0;
+
+    if (config_kernel->planification_algorithm == PLAN_CMN) {
+        if (queues_algorithms == NULL ||
+            parsear_queues_algorithms(queues_algorithms, &config_kernel->algoritmos_por_cola,
+                                      &config_kernel->cantidad_colas) != 0) {
+            config_destroy(config);
+            free(config_kernel->log_level);
+            free(config_kernel->ip_memoria);
+            free(config_kernel->puerto_memoria);
+            free(config_kernel->puerto_escucha);
+            free(config_kernel);
+            config_kernel = NULL;
+            return -1;
+        }
+    }
 
     config_destroy(config);
     return 0;
@@ -1318,11 +1482,14 @@ static void liberar_recursos(void) {
         logger = NULL;
     }
 
+    destruir_colas_cmn();
+
     if (config_kernel != NULL) {
         free(config_kernel->log_level);
         free(config_kernel->ip_memoria);
         free(config_kernel->puerto_memoria);
         free(config_kernel->puerto_escucha);
+        free(config_kernel->algoritmos_por_cola);
         free(config_kernel);
         config_kernel = NULL;
     }
