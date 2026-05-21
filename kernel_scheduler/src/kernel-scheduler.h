@@ -21,9 +21,15 @@
 #define OP_HANDSHAKE_SCHEDULER 3
 
 typedef enum {
-    FIFO_ALG,
-    RR_ALG
-} t_algoritmo_corto_plazo;
+    PLAN_FIFO,
+    PLAN_RR,
+    PLAN_CMN
+} t_planification_algorithm;
+
+typedef enum {
+    COLA_FIFO,
+    COLA_RR
+} t_algoritmo_cola;
 // Estados de proceso
 typedef enum {
     NEW,
@@ -62,8 +68,11 @@ typedef struct {
     char* puerto_memoria;
     char* puerto_escucha;
     uint32_t suspension_timeout;
-    t_algoritmo_corto_plazo algoritmo_corto_plazo;
-    uint32_t rr_quantum_ms;
+    t_planification_algorithm planification_algorithm;
+    t_algoritmo_cola* algoritmos_por_cola;
+    uint32_t cantidad_colas;
+    uint32_t rr_quantum;
+    bool queue_preemption;
     uint32_t grado_multiprogramacion;
 } t_config_kernel;
 
