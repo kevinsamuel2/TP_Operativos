@@ -81,6 +81,10 @@ int tcp_iniciar_servidor(const char *puerto)
 		if (socket_servidor == -1) {
 			continue;
 		}
+		// Permitir reusar el puerto inmediatamente después de cerrar el socket
+		int reuse = 1;
+		setsockopt(socket_servidor, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+		
 		if (bind(socket_servidor, p->ai_addr, p->ai_addrlen) == -1) {
 			close(socket_servidor);
 			socket_servidor = -1;
