@@ -715,6 +715,8 @@ static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo) {
         return -1;
     }
 
+    log_info(logger, "[DEBUG] Mensaje recibido de CPU: operacion=%d, pid=%u, pc=%u", operacion, pid, pc);
+
     pcb->program_counter = pc;
 
     if (pid != pcb->pid) {

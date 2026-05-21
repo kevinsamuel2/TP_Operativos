@@ -307,34 +307,42 @@ static int enviar_string_a_scheduler(const char* texto)
 static int enviar_syscall_a_scheduler(uint32_t pid, uint32_t pc, t_instruccion_decodificada instruccion)
 {
     int operacion = OP_CPU_SYSCALL;
+    log_info(logger, "[DEBUG] Enviando syscall %s (PID: %u, PC: %u, arg1: %s, arg2: %s)",
+        instruccion.opcode, pid, pc, instruccion.arg1, instruccion.arg2);
 
     if (send(socket_kernel_scheduler, &operacion, sizeof(int), 0) <= 0)
     {
+        log_error(logger, "[DEBUG] Error enviando operacion syscall a scheduler");
         return -1;
     }
 
     if (send(socket_kernel_scheduler, &pid, sizeof(uint32_t), 0) <= 0)
     {
+        log_error(logger, "[DEBUG] Error enviando pid a scheduler");
         return -1;
     }
 
     if (send(socket_kernel_scheduler, &pc, sizeof(uint32_t), 0) <= 0)
     {
+        log_error(logger, "[DEBUG] Error enviando pc a scheduler");
         return -1;
     }
 
     if (enviar_string_a_scheduler(instruccion.opcode) != 0)
     {
+        log_error(logger, "[DEBUG] Error enviando opcode a scheduler");
         return -1;
     }
 
     if (enviar_string_a_scheduler(instruccion.arg1) != 0)
     {
+        log_error(logger, "[DEBUG] Error enviando arg1 a scheduler");
         return -1;
     }
 
     if (enviar_string_a_scheduler(instruccion.arg2) != 0)
     {
+        log_error(logger, "[DEBUG] Error enviando arg2 a scheduler");
         return -1;
     }
 
