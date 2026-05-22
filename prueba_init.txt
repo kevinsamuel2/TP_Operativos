@@ -1,5 +1,0 @@
-SET EAX 1
-INIT_PROC pruebas/prueba_io.txt 1
-INIT_PROC pruebas/prueba_rr.txt 2
-SET EBX 1
-EXIT
