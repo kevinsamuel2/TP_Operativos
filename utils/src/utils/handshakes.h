@@ -14,9 +14,14 @@
 #define OP_READ_BLOCK 14
 #define OP_WRITE_BLOCK 15
 
+#define OP_READ_MEMORY_MOCK 16
+#define OP_WRITE_MEMORY_MOCK 17
+
 #define OP_DISPATCH_PROCESS 20
 #define OP_CPU_FINISHED 21
 #define OP_CPU_SYSCALL 22
 #define OP_CPU_ERROR 23
+
+
 
 #endif

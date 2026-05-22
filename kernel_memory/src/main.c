@@ -233,6 +233,63 @@ void* atender_cliente(void *arg)
 			free(buffer);
 			break;
 		}
+		case OP_READ_MEMORY_MOCK: {
+		int pid;
+		int direccion_logica;
+		int tamanio;
+
+		if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
+		if (recv(socket_cliente, &direccion_logica, sizeof(int), MSG_WAITALL) <= 0) break;
+		if (recv(socket_cliente, &tamanio, sizeof(int), MSG_WAITALL) <= 0) break;
+
+		int respuesta = 1; // OK
+		send(socket_cliente, &respuesta, sizeof(int), 0);
+
+		log_info(logger,
+			"## PID: %d - Lectura mock - Dir. Lógica: %d - Tamaño: %d - OK",
+			pid,
+			direccion_logica,
+			tamanio
+		);
+
+		break;
+	}
+
+	case OP_WRITE_MEMORY_MOCK: {
+		int pid;
+		int direccion_logica;
+		int tamanio;
+
+		if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
+		if (recv(socket_cliente, &direccion_logica, sizeof(int), MSG_WAITALL) <= 0) break;
+		if (recv(socket_cliente, &tamanio, sizeof(int), MSG_WAITALL) <= 0) break;
+
+		char* buffer = malloc(tamanio);
+		if (buffer == NULL) {
+			int respuesta = 0;
+			send(socket_cliente, &respuesta, sizeof(int), 0);
+			break;
+		}
+
+		if (recv(socket_cliente, buffer, tamanio, MSG_WAITALL) <= 0) {
+			free(buffer);
+			break;
+		}
+
+		free(buffer);
+
+		int respuesta = 1; // OK
+		send(socket_cliente, &respuesta, sizeof(int), 0);
+
+		log_info(logger,
+			"## PID: %d - Escritura mock - Dir. Lógica: %d - Tamaño: %d - OK",
+			pid,
+			direccion_logica,
+			tamanio
+		);
+
+		break;
+	}
 		default:
 			log_error(logger, "Operación desconocida: %d", operacion_real);
 			break;
