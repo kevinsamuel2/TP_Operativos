@@ -6,11 +6,10 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 #include <commons/log.h>
 #include <commons/config.h>
-
-#define OP_HANDSHAKE_IO 3
 
 typedef struct {
     char* log_level;
