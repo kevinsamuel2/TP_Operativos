@@ -3,13 +3,16 @@
 t_resultado_ciclo ejecutar_ciclo_instruccion(
     uint32_t pid,
     t_registros_cpu* registros,
-    t_instruccion_decodificada* instruccion_salida
+    t_instruccion_decodificada* instruccion_salida,
+    uint32_t quantum
 )
 {
     if (registros == NULL)
     {
         return CICLO_ERROR;
     }
+
+    uint32_t instrucciones_ejecutadas = 0;
 
     while (1)
     {
@@ -53,6 +56,8 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(
             registros->pc++;
         }
 
+        instrucciones_ejecutadas++;
+
         if (resultado == RES_FIN_PROCESO)
         {
             return CICLO_FIN_PROCESO;
@@ -66,6 +71,11 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(
         if (resultado == RES_ERROR)
         {
             return CICLO_ERROR;
+        }
+
+        if (quantum > 0 && instrucciones_ejecutadas >= quantum)
+        {
+            return CICLO_QUANTUM_EXCEEDED;
         }
     }
 }

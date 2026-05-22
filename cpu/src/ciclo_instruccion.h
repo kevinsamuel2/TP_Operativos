@@ -9,13 +9,15 @@ typedef enum
 {
     CICLO_FIN_PROCESO,
     CICLO_SYSCALL,
-    CICLO_ERROR
+    CICLO_ERROR,
+    CICLO_QUANTUM_EXCEEDED
 } t_resultado_ciclo;
 
 t_resultado_ciclo ejecutar_ciclo_instruccion(
     uint32_t pid,
     t_registros_cpu* registros,
-    t_instruccion_decodificada* instruccion_salida
+    t_instruccion_decodificada* instruccion_salida,
+    uint32_t quantum
 );
 
 #endif

@@ -824,6 +824,10 @@ static int enviar_proceso_a_cpu(t_pcb* pcb) {
         return -1;
     }
 
+    if (send(socket_cpu, &pcb->quantum_restante, sizeof(uint32_t), 0) <= 0) {
+        return -1;
+    }
+
     return 0;
 }
 
@@ -926,6 +930,14 @@ static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo) {
         free(arg1);
         free(arg2);
 
+        return 0;
+    }
+
+    if (operacion == OP_CPU_QUANTUM_EXCEEDED) {
+        log_info(logger, "## (%d) Desalojado por fin de quantum", pcb->pid);
+        pcb->quantum_restante = config_kernel->rr_quantum;
+        *bloqueo = false;
+        *finalizo = false;
         return 0;
     }
 

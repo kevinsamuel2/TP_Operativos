@@ -213,9 +213,11 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
 
         uint32_t pid = 0;
         uint32_t pc = 0;
+        uint32_t quantum = 0;
 
         if (recibir_uint32(socket_kernel_scheduler, &pid) != 0 ||
-            recibir_uint32(socket_kernel_scheduler, &pc) != 0)
+            recibir_uint32(socket_kernel_scheduler, &pc) != 0 ||
+            recibir_uint32(socket_kernel_scheduler, &quantum) != 0)
         {
             log_error(logger, "Error recibiendo proceso desde Kernel Scheduler");
             return;
@@ -228,7 +230,7 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
         t_instruccion_decodificada instruccion;
         memset(&instruccion, 0, sizeof(t_instruccion_decodificada));
 
-        t_resultado_ciclo resultado = ejecutar_ciclo_instruccion(pid, registros, &instruccion);
+        t_resultado_ciclo resultado = ejecutar_ciclo_instruccion(pid, registros, &instruccion, quantum);
 
         if (resultado == CICLO_FIN_PROCESO)
         {
@@ -237,6 +239,10 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
         else if (resultado == CICLO_SYSCALL)
         {
             enviar_syscall_a_scheduler(pid, registros->pc, instruccion);
+        }
+        else if (resultado == CICLO_QUANTUM_EXCEEDED)
+        {
+            enviar_resultado_a_scheduler(OP_CPU_QUANTUM_EXCEEDED, pid, registros->pc);
         }
         else
         {

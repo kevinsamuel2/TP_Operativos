@@ -21,7 +21,6 @@
 #define OP_CPU_FINISHED 21
 #define OP_CPU_SYSCALL 22
 #define OP_CPU_ERROR 23
-
-
+#define OP_CPU_QUANTUM_EXCEEDED 24
 
 #endif
