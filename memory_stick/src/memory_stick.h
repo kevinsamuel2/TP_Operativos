@@ -3,11 +3,18 @@
 
 #include <commons/config.h>
 #include <commons/log.h>
+#include <stddef.h>
 #include <stdint.h>
+
+#define OP_ESCRITURA 1
+#define OP_LECTURA 2
+#define RESPUESTA_OK 0
+#define RESPUESTA_ERROR 1
 
 extern t_config *config;
 extern t_log *logger;
 extern void *memoria_principal;
+extern uint32_t tamanio_memoria;
 extern int socket_kernel_memory;
 extern uint32_t memory_delay;
 extern char *ip_kernel_memory;
@@ -19,8 +26,15 @@ void cargar_config(const char *config_path);
 void inicializar_logger(void);
 void reservar_memoria(const char *tamanio_str);
 void conectar_a_kernel_memory(void);
+void iniciar_atencion_kernel_memory(void);
 void iniciar_servidor_cpu(void);
+void *atender_kernel_memory(void *arg);
 void *atender_cpu(void *arg);
+int recibir_todo(int socket, void *buffer, size_t tamanio);
+int enviar_todo(int socket, const void *buffer, size_t tamanio);
+int atender_operaciones_memoria(int socket, const char *origen);
+int atender_escritura(int socket);
+int atender_lectura(int socket);
 void liberar_recursos(void);
 void report_error(const char *mensaje);
 
