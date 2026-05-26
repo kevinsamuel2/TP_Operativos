@@ -60,9 +60,11 @@ void cargar_config(const char *config_path)
     ip_kernel_memory = config_get_string_value(config, "IP_KERNEL_MEMORY");
     puerto_kernel_memory = config_get_string_value(config, "PUERTO_KERNEL_MEMORY");
     puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
+    char *log_level_str = config_get_string_value(config, "LOG_LEVEL");
     char *delay_str = config_get_string_value(config, "MEMORY_DELAY");
 
-    if (ip_kernel_memory == NULL || puerto_kernel_memory == NULL || puerto_escucha == NULL || delay_str == NULL) {
+    if (log_level_str == NULL || ip_kernel_memory == NULL || puerto_kernel_memory == NULL ||
+        puerto_escucha == NULL || delay_str == NULL) {
         fprintf(stderr, "[STICK] Falta una clave obligatoria en la configuración. Requiere: LOG_LEVEL, MEMORY_DELAY, IP_KERNEL_MEMORY, PUERTO_KERNEL_MEMORY, PUERTO_ESCUCHA\n");
         config_destroy(config);
         exit(EXIT_FAILURE);
@@ -166,7 +168,7 @@ void conectar_a_kernel_memory(void)
 
 void enviar_handshake_kernel_memory(void)
 {
-    uint32_t handshake = HANDSHAKE_MEMORY_STICK;
+    uint32_t handshake = OP_HANDSHAKE_MEMORY_STICK;
 
     if (enviar_todo(socket_kernel_memory, &handshake, sizeof(handshake)) != 0 ||
         enviar_todo(socket_kernel_memory, &tamanio_memoria, sizeof(tamanio_memoria)) != 0) {
