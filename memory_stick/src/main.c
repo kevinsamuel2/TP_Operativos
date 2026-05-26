@@ -160,7 +160,18 @@ void conectar_a_kernel_memory(void)
         report_error("[STICK] Error conectando con Kernel Memory");
     }
 
+    enviar_handshake_kernel_memory();
     log_info(logger, "## Conectado a Kernel Memory");
+}
+
+void enviar_handshake_kernel_memory(void)
+{
+    uint32_t handshake = HANDSHAKE_MEMORY_STICK;
+
+    if (enviar_todo(socket_kernel_memory, &handshake, sizeof(handshake)) != 0 ||
+        enviar_todo(socket_kernel_memory, &tamanio_memoria, sizeof(tamanio_memoria)) != 0) {
+        report_error("[STICK] Error enviando handshake a Kernel Memory");
+    }
 }
 
 void iniciar_atencion_kernel_memory(void)

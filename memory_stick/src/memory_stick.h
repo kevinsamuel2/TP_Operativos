@@ -10,6 +10,7 @@
 #define OP_LECTURA 2
 #define RESPUESTA_OK 0
 #define RESPUESTA_ERROR 1
+#define HANDSHAKE_MEMORY_STICK 100
 
 extern t_config *config;
 extern t_log *logger;
@@ -26,6 +27,7 @@ void cargar_config(const char *config_path);
 void inicializar_logger(void);
 void reservar_memoria(const char *tamanio_str);
 void conectar_a_kernel_memory(void);
+void enviar_handshake_kernel_memory(void);
 void iniciar_atencion_kernel_memory(void);
 void iniciar_servidor_cpu(void);
 void *atender_kernel_memory(void *arg);
