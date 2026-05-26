@@ -14,19 +14,43 @@
 
 static t_config *config;
 static t_log *logger;
-// Espacio libre mock fijo para el checkpoint 2
-static int espacio_libre_mock = 4096;
 static int swap_block_size = 0;
 static int swap_file_size = 0;
-
+static pthread_mutex_t mutex_memoria = PTHREAD_MUTEX_INITIALIZER; // mutex para region critica de manejo de segmentos
+static uint32_t memoria_total = 0;
 
 // es una estructura que almacena las instrucciones de un proceso
 typedef struct {
 	int pid;
 	t_list *instrucciones; // Lista con las instrucciones
+	t_list *tabla_segmentos; // Lista con los segmentos
 } t_proceso;
 
 static t_list *procesos_lista;
+
+// es una estructura que guarda los segmentos de un proceso
+typedef struct {
+	int id_segmento;
+	uint32_t base;
+	uint32_t limite;
+} t_segmento;
+
+// estructura para guarda un espacio libre de memoria principal.
+typedef struct {
+	uint32_t base;
+	uint32_t tamanio;
+} t_hueco_libre;
+static t_list *huecos_libres;
+
+// un Memory Stick conectado al Kernel Memory.
+typedef struct {
+	int socket;
+	uint32_t base_global;
+	uint32_t tamanio;
+	pthread_mutex_t mutex_socket;
+} t_memory_stick_conectado;
+static t_list *memory_sticks;
+
 
 t_list* cargar_instrucciones_desde_archivo(const char *ruta_archivo) {
 	t_list *instrucciones = list_create();
@@ -64,10 +88,101 @@ t_proceso* buscar_proceso_por_pid(int pid) {
 	}
 	return NULL;
 }
+bool hueco_ordenado_por_base(void *a, void *b) // función para ordenar los huecos libres por dirección base.
+{
+	t_hueco_libre *h1 = (t_hueco_libre *)a;
+	t_hueco_libre *h2 = (t_hueco_libre *)b;
+
+	return h1->base < h2->base;
+}
+
+void consolidar_huecos_libres(void) // función para unir huecos libres que estan separados.
+{
+	list_sort(huecos_libres, hueco_ordenado_por_base);
+
+	int i = 0;
+
+	while (i < list_size(huecos_libres) - 1) {
+		t_hueco_libre *actual = list_get(huecos_libres, i);
+		t_hueco_libre *siguiente = list_get(huecos_libres, i + 1);
+
+		if (actual->base + actual->tamanio == siguiente->base) {
+			actual->tamanio += siguiente->tamanio;
+			list_remove(huecos_libres, i + 1);
+			free(siguiente);
+		} else {
+			i++;
+		}
+	}
+}
+
+void agregar_hueco_libre(uint32_t base, uint32_t tamanio)
+{
+	t_hueco_libre *hueco = malloc(sizeof(t_hueco_libre));
+
+	if (hueco == NULL) {
+		log_error(logger, "No se pudo reservar memoria para hueco libre");
+		return;
+	}
+
+	hueco->base = base;
+	hueco->tamanio = tamanio;
+
+	list_add(huecos_libres, hueco);
+	consolidar_huecos_libres();
+}
+
+uint32_t obtener_espacio_libre_real(void)
+{
+	uint32_t total = 0;
+
+	pthread_mutex_lock(&mutex_memoria);
+
+	for (int i = 0; i < list_size(huecos_libres); i++) {
+		t_hueco_libre *hueco = list_get(huecos_libres, i);
+		total += hueco->tamanio;
+	}
+
+	pthread_mutex_unlock(&mutex_memoria);
+
+	return total;
+}
+
+// Guarda su socket, base global y tamaño en la lista memory_sticks
+// Agrega la memoria que aporta como hueco libre disponible
+// Actualiza memoria_total para que el próximo stick arranque despues
+void registrar_memory_stick(int socket_cliente, uint32_t tamanio_stick) 
+{
+	t_memory_stick_conectado *stick = malloc(sizeof(t_memory_stick_conectado));
+
+	if (stick == NULL) {
+		log_error(logger, "No se pudo reservar memoria para Memory Stick");
+		close(socket_cliente);
+		return;
+	}
+
+	pthread_mutex_init(&stick->mutex_socket, NULL);
+
+	pthread_mutex_lock(&mutex_memoria);
+
+	stick->socket = socket_cliente;
+	stick->base_global = memoria_total;
+	stick->tamanio = tamanio_stick;
+
+	list_add(memory_sticks, stick);
+
+	agregar_hueco_libre(memoria_total, tamanio_stick);
+	memoria_total += tamanio_stick;
+
+	pthread_mutex_unlock(&mutex_memoria);
+
+	log_info(logger, "## Memory Stick de %u bytes Conectada", tamanio_stick);
+}
 
 void crear_proceso(int pid, const char *path_instrucciones) {
 	t_proceso *nuevo_proceso = malloc(sizeof(t_proceso));
 	nuevo_proceso->pid = pid;
+	nuevo_proceso->tabla_segmentos = list_create();
 	
 	// construye la ruta completa del archivo
 	char *scripts_basepath = config_get_string_value(config, "SCRIPTS_BASEPATH");
@@ -95,11 +210,6 @@ char* obtener_instruccion(int pid, int pc) {
 	return instruccion;
 }
 
-// Checkpoint 2: devuelve espacio libre mock con un valor fijo hardcodeado
-int obtener_espacio_libre_mock(void) 
-{
-    return espacio_libre_mock;
-}
 
 void* atender_cliente(void *arg)
 {
@@ -184,9 +294,9 @@ void* atender_cliente(void *arg)
 			break;
 		}
 		case OP_GET_FREE_SPACE: {
-			int espacio = obtener_espacio_libre_mock();
-			send(socket_cliente, &espacio, sizeof(int), 0);
-			log_info(logger, "## Espacio libre mock enviado: %d", espacio);
+			uint32_t espacio = obtener_espacio_libre_real();
+			send(socket_cliente, &espacio, sizeof(uint32_t), 0);
+			log_info(logger, "## Espacio libre real enviado: %u", espacio);
 			break;
 		}
 		case OP_INFO_SWAP: {
@@ -329,6 +439,10 @@ int main(int argc, char *argv[])
 
 	// inicializa la lista de procesos
 	procesos_lista = list_create();
+	// !!!!!
+	procesos_lista = list_create();
+	huecos_libres = list_create();
+	memory_sticks = list_create();
 
 	char *puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
 	if (puerto_escucha == NULL) {
