@@ -16,8 +16,8 @@
 #include <unistd.h>
 
 #include "memory_stick.h"
-#include "../../utils/tcp_client/tcp_client.h"
-#include "../../utils/tcp_server/tcp_server.h"
+#include "../../utils/src/utils/hello.h"
+#include "../../utils/src/utils/handshakes.h"
 
 t_config *config = NULL;
 t_log *logger = NULL;
@@ -89,7 +89,7 @@ void inicializar_logger(void)
         log_level = log_level_from_string(log_level_str);
     }
 
-    logger = log_create("memory_stick.log", "MEMORY_STICK", false, log_level);
+    logger = log_create("memory_stick.log", "MEMORY_STICK", true, log_level);
     if (logger == NULL) {
         fprintf(stderr, "[STICK] No se pudo crear el logger\n");
         config_destroy(config);
@@ -117,23 +117,18 @@ void reservar_memoria(const char *tamanio_str)
     tamanio_memoria = (uint32_t)tamanio;
 }
 
-int crear_conexion(const char *ip, const char *puerto)
+int conectar_a_kernel_memory(void)
 {
-    if (ip == NULL || puerto == NULL) {
+    socket_kernel_memory = crear_conexion(ip_kernel_memory, puerto_kernel_memory);
+    if (socket_kernel_memory < 0) {
         return -1;
     }
 
-    struct addrinfo hints;
-    struct addrinfo *result = NULL;
-    int socket_cliente = -1;
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-
-    int rc = getaddrinfo(ip, puerto, &hints, &result);
-    if (rc != 0 || result == NULL) {
+    int operacion = OP_HANDSHAKE_STICK;
+    ssize_t enviados = send(socket_kernel_memory, &operacion, sizeof(operacion), 0);
+    if (enviados != sizeof(operacion)) {
+        close(socket_kernel_memory);
+        socket_kernel_memory = -1;
         return -1;
     }
 
@@ -164,6 +159,7 @@ void conectar_a_kernel_memory(void)
 
     enviar_handshake_kernel_memory();
     log_info(logger, "## Conectado a Kernel Memory");
+    return 0;
 }
 
 void enviar_handshake_kernel_memory(void)
