@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <stdint.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include "../../utils/src/utils/hello.h"
 #include <utils/handshakes.h>
 
@@ -237,12 +238,23 @@ void* atender_cliente(void *arg)
 	case OP_HANDSHAKE_SCHEDULER:
 		log_info(logger, "## Kernel Scheduler Conectado - FD del socket: %d", socket_cliente);
 		break;
-	case OP_HANDSHAKE_STICK:
-		log_info(logger, "## Memory Stick Conectado");
-		break;
+	case OP_HANDSHAKE_STICK: {
+		uint32_t tamanio_stick = 0;
+
+		if (recv(socket_cliente, &tamanio_stick, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+			log_error(logger, "Error recibiendo tamaño de Memory Stick");
+			close(socket_cliente);
+			return NULL;
+		}
+
+		registrar_memory_stick(socket_cliente, tamanio_stick);
+
+		return NULL;
+	}
 	default:
 		log_error(logger, "Handshake desconocido (operación %d)", operacion);
-		break;
+		close(socket_cliente);
+		return NULL;
 	}
 
 	int operacion_real;
@@ -438,8 +450,6 @@ int main(int argc, char *argv[])
 	}
 
 	// inicializa la lista de procesos
-	procesos_lista = list_create();
-	// !!!!!
 	procesos_lista = list_create();
 	huecos_libres = list_create();
 	memory_sticks = list_create();
