@@ -180,6 +180,208 @@ void registrar_memory_stick(int socket_cliente, uint32_t tamanio_stick)
 	log_info(logger, "## Memory Stick de %u bytes Conectada", tamanio_stick);
 }
 
+int buscar_hueco_best_fit(uint32_t tamanio)
+{
+	int indice_mejor = -1;
+	uint32_t menor_sobrante = UINT32_MAX;
+
+	for (int i = 0; i < list_size(huecos_libres); i++) {
+		t_hueco_libre *hueco = list_get(huecos_libres, i);
+
+		if (hueco->tamanio >= tamanio) {
+			uint32_t sobrante = hueco->tamanio - tamanio;
+
+			if (sobrante < menor_sobrante) {
+				menor_sobrante = sobrante;
+				indice_mejor = i;
+			}
+		}
+	}
+
+	return indice_mejor;
+}
+
+int buscar_hueco_worst_fit(uint32_t tamanio)
+{
+	int indice_peor = -1;
+	uint32_t mayor_sobrante = 0;
+
+	for (int i = 0; i < list_size(huecos_libres); i++) {
+		t_hueco_libre *hueco = list_get(huecos_libres, i);
+
+		if (hueco->tamanio >= tamanio) {
+			uint32_t sobrante = hueco->tamanio - tamanio;
+
+			if (indice_peor == -1 || sobrante > mayor_sobrante) {
+				mayor_sobrante = sobrante;
+				indice_peor = i;
+			}
+		}
+	}
+
+	return indice_peor;
+}
+
+int seleccionar_hueco(uint32_t tamanio)
+{
+	char *algoritmo = config_get_string_value(config, "ALLOCATION_STRATEGY");
+
+	if (algoritmo == NULL) {
+		log_error(logger, "No está configurado ALLOCATION_STRATEGY");
+		return -1;
+	}
+
+	if (strcmp(algoritmo, "BEST") == 0) {
+		return buscar_hueco_best_fit(tamanio);
+	}
+
+	if (strcmp(algoritmo, "WORST") == 0) {
+		return buscar_hueco_worst_fit(tamanio);
+	}
+
+	log_error(logger, "ALLOCATION_STRATEGY inválido: %s", algoritmo);
+	return -1;
+}
+
+uint32_t calcular_espacio_libre_sin_lock(void)
+{
+	uint32_t total = 0;
+
+	for (int i = 0; i < list_size(huecos_libres); i++) {
+		t_hueco_libre *hueco = list_get(huecos_libres, i);
+		total += hueco->tamanio;
+	}
+
+	return total;
+}
+
+bool proceso_tiene_segmento(t_proceso *proceso, int id_segmento)
+{
+	for (int i = 0; i < list_size(proceso->tabla_segmentos); i++) {
+		t_segmento *segmento = list_get(proceso->tabla_segmentos, i);
+
+		if (segmento->id_segmento == id_segmento) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+int crear_segmento_memoria(int pid, int id_segmento, uint32_t tamanio, uint32_t *base_out, uint32_t *limite_out)
+{
+	pthread_mutex_lock(&mutex_memoria);
+
+	int segment_max_size = config_get_int_value(config, "SEGMENT_MAX_SIZE");
+
+	if (tamanio == 0 || tamanio > (uint32_t)segment_max_size) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	t_proceso *proceso = buscar_proceso_por_pid(pid);
+
+	if (proceso == NULL) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	if (proceso_tiene_segmento(proceso, id_segmento)) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	int indice_hueco = seleccionar_hueco(tamanio);
+
+	if (indice_hueco == -1) {
+		uint32_t espacio_libre_total = calcular_espacio_libre_sin_lock();
+
+		pthread_mutex_unlock(&mutex_memoria);
+
+		if (espacio_libre_total >= tamanio) {
+			return MEM_RESULT_NECESITA_COMPACTACION;
+		}
+
+		return MEM_RESULT_SIN_ESPACIO;
+	}
+
+	t_hueco_libre *hueco = list_get(huecos_libres, indice_hueco);
+
+	uint32_t base_asignada = hueco->base;
+
+	t_segmento *segmento = malloc(sizeof(t_segmento));
+
+	if (segmento == NULL) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	segmento->id_segmento = id_segmento;
+	segmento->base = base_asignada;
+	segmento->limite = tamanio;
+
+	list_add(proceso->tabla_segmentos, segmento);
+
+	hueco->base += tamanio;
+	hueco->tamanio -= tamanio;
+
+	if (hueco->tamanio == 0) {
+		list_remove(huecos_libres, indice_hueco);
+		free(hueco);
+	}
+
+	if (base_out != NULL) {
+		*base_out = segmento->base;
+	}
+
+	if (limite_out != NULL) {
+		*limite_out = segmento->limite;
+	}
+
+	pthread_mutex_unlock(&mutex_memoria);
+
+	log_info(logger, "## PID: %d - Segmento Creado %d - Tamaño: %u",
+	         pid, id_segmento, tamanio);
+
+	return MEM_RESULT_OK;
+}
+
+int eliminar_segmento_memoria(int pid, int id_segmento)
+{
+	pthread_mutex_lock(&mutex_memoria);
+
+	t_proceso *proceso = buscar_proceso_por_pid(pid);
+
+	if (proceso == NULL) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	for (int i = 0; i < list_size(proceso->tabla_segmentos); i++) {
+		t_segmento *segmento = list_get(proceso->tabla_segmentos, i);
+
+		if (segmento->id_segmento == id_segmento) {
+			uint32_t base_liberada = segmento->base;
+			uint32_t tamanio_liberado = segmento->limite;
+
+			list_remove(proceso->tabla_segmentos, i);
+			free(segmento);
+
+			agregar_hueco_libre(base_liberada, tamanio_liberado);
+
+			pthread_mutex_unlock(&mutex_memoria);
+
+			log_info(logger, "## PID: %d - Segmento Eliminado %d - Tamaño: %u",
+			         pid, id_segmento, tamanio_liberado);
+
+			return MEM_RESULT_OK;
+		}
+	}
+
+	pthread_mutex_unlock(&mutex_memoria);
+	return MEM_RESULT_ERROR;
+}
+
 void crear_proceso(int pid, const char *path_instrucciones) {
 	t_proceso *nuevo_proceso = malloc(sizeof(t_proceso));
 	nuevo_proceso->pid = pid;
@@ -309,6 +511,40 @@ void* atender_cliente(void *arg)
 			uint32_t espacio = obtener_espacio_libre_real();
 			send(socket_cliente, &espacio, sizeof(uint32_t), 0);
 			log_info(logger, "## Espacio libre real enviado: %u", espacio);
+			break;
+		}case OP_CREATE_SEGMENT: {
+			int pid;
+			int id_segmento;
+			uint32_t tamanio;
+
+			if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
+			if (recv(socket_cliente, &id_segmento, sizeof(int), MSG_WAITALL) <= 0) break;
+			if (recv(socket_cliente, &tamanio, sizeof(uint32_t), MSG_WAITALL) <= 0) break;
+
+			uint32_t base = 0;
+			uint32_t limite = 0;
+
+			int resultado = crear_segmento_memoria(pid, id_segmento, tamanio, &base, &limite);
+
+			send(socket_cliente, &resultado, sizeof(int), 0);
+
+			if (resultado == MEM_RESULT_OK) {
+				send(socket_cliente, &base, sizeof(uint32_t), 0);
+				send(socket_cliente, &limite, sizeof(uint32_t), 0);
+			}
+
+			break;
+		} case OP_DELETE_SEGMENT: {
+			int pid;
+			int id_segmento;
+
+			if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
+			if (recv(socket_cliente, &id_segmento, sizeof(int), MSG_WAITALL) <= 0) break;
+
+			int resultado = eliminar_segmento_memoria(pid, id_segmento);
+
+			send(socket_cliente, &resultado, sizeof(int), 0);
+
 			break;
 		}
 		case OP_INFO_SWAP: {
