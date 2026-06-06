@@ -26,6 +26,8 @@
 #define OP_CPU_ERROR 23
 #define OP_CPU_QUANTUM_EXCEEDED 24
 
+#define OP_COMPACT_MEMORY 25
+
 // Resultados de memoria
 #define MEM_RESULT_ERROR 0
 #define MEM_RESULT_OK 1

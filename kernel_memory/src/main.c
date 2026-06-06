@@ -96,7 +96,13 @@ bool hueco_ordenado_por_base(void *a, void *b) // función para ordenar los huec
 
 	return h1->base < h2->base;
 }
+bool segmento_ordenado_por_base(void *a, void *b)
+{
+	t_segmento *s1 = (t_segmento *)a;
+	t_segmento *s2 = (t_segmento *)b;
 
+	return s1->base < s2->base;
+}
 void consolidar_huecos_libres(void) // función para unir huecos libres que estan separados.
 {
 	list_sort(huecos_libres, hueco_ordenado_por_base);
@@ -131,6 +137,13 @@ void agregar_hueco_libre(uint32_t base, uint32_t tamanio)
 
 	list_add(huecos_libres, hueco);
 	consolidar_huecos_libres();
+}
+void limpiar_huecos_libres(void)
+{
+	while (list_size(huecos_libres) > 0) {
+		t_hueco_libre *hueco = list_remove(huecos_libres, 0);
+		free(hueco);
+	}
 }
 
 uint32_t obtener_espacio_libre_real(void)
@@ -381,6 +394,66 @@ int eliminar_segmento_memoria(int pid, int id_segmento)
 	pthread_mutex_unlock(&mutex_memoria);
 	return MEM_RESULT_ERROR;
 }
+int compactar_memoria(void)
+{
+	pthread_mutex_lock(&mutex_memoria);
+
+	t_list *segmentos_ocupados = list_create();
+
+	if (segmentos_ocupados == NULL) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	for (int i = 0; i < list_size(procesos_lista); i++) {
+		t_proceso *proceso = list_get(procesos_lista, i);
+
+		for (int j = 0; j < list_size(proceso->tabla_segmentos); j++) {
+			t_segmento *segmento = list_get(proceso->tabla_segmentos, j);
+			list_add(segmentos_ocupados, segmento);
+		}
+	}
+
+	list_sort(segmentos_ocupados, segmento_ordenado_por_base);
+
+	uint32_t base_actual = 0;
+
+	for (int i = 0; i < list_size(segmentos_ocupados); i++) {
+		t_segmento *segmento = list_get(segmentos_ocupados, i);
+
+		segmento->base = base_actual;
+		base_actual += segmento->limite;
+	}
+
+	limpiar_huecos_libres();
+
+	if (base_actual < memoria_total) {
+		t_hueco_libre *hueco_final = malloc(sizeof(t_hueco_libre));
+
+		if (hueco_final == NULL) {
+			list_destroy(segmentos_ocupados);
+			pthread_mutex_unlock(&mutex_memoria);
+			return MEM_RESULT_ERROR;
+		}
+
+		hueco_final->base = base_actual;
+		hueco_final->tamanio = memoria_total - base_actual;
+
+		list_add(huecos_libres, hueco_final);
+	}
+
+	list_destroy(segmentos_ocupados);
+
+	int compaction_delay = config_get_int_value(config, "COMPACTION_DELAY");
+
+	if (compaction_delay > 0) {
+		usleep(compaction_delay * 1000);
+	}
+
+	pthread_mutex_unlock(&mutex_memoria);
+
+	return MEM_RESULT_OK;
+}
 
 void crear_proceso(int pid, const char *path_instrucciones) {
 	t_proceso *nuevo_proceso = malloc(sizeof(t_proceso));
@@ -546,8 +619,19 @@ void* atender_cliente(void *arg)
 			send(socket_cliente, &resultado, sizeof(int), 0);
 
 			break;
-		}
-		case OP_INFO_SWAP: {
+		}case OP_COMPACT_MEMORY: {
+			int resultado = compactar_memoria();
+
+			send(socket_cliente, &resultado, sizeof(int), 0);
+
+			if (resultado == MEM_RESULT_OK) {
+				log_info(logger, "## Compactación finalizada correctamente");
+			} else {
+				log_error(logger, "Error al compactar memoria");
+			}
+
+			break;
+		}case OP_INFO_SWAP: {
 
 			// guarda el tamaño del payload
 			uint32_t size_payload;
