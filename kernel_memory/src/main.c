@@ -13,12 +13,22 @@
 #include "../../utils/src/utils/hello.h"
 #include <utils/handshakes.h>
 
+
 static t_config *config;
 static t_log *logger;
 static int swap_block_size = 0;
 static int swap_file_size = 0;
 static pthread_mutex_t mutex_memoria = PTHREAD_MUTEX_INITIALIZER; // mutex para region critica de manejo de segmentos
 static uint32_t memoria_total = 0;
+static int socket_scheduler = -1;
+static pthread_mutex_t mutex_scheduler = PTHREAD_MUTEX_INITIALIZER;
+
+
+void registrar_scheduler(int socket_cliente);
+void avisar_scheduler(int operacion);
+void eliminar_memory_stick_por_socket(int socket_stick);
+void monitorear_desconexion_memory_stick(int socket_stick);
+
 
 // es una estructura que almacena las instrucciones de un proceso
 typedef struct {
@@ -191,6 +201,7 @@ void registrar_memory_stick(int socket_cliente, uint32_t tamanio_stick)
 	pthread_mutex_unlock(&mutex_memoria);
 
 	log_info(logger, "## Memory Stick de %u bytes Conectada", tamanio_stick);
+	avisar_scheduler(OP_MEMORY_ADDED);
 }
 
 int buscar_hueco_best_fit(uint32_t tamanio)
@@ -486,6 +497,80 @@ char* obtener_instruccion(int pid, int pc) {
 	return instruccion;
 }
 
+void registrar_scheduler(int socket_cliente)
+{
+	pthread_mutex_lock(&mutex_scheduler);
+	socket_scheduler = socket_cliente;
+	pthread_mutex_unlock(&mutex_scheduler);
+}
+
+void avisar_scheduler(int operacion)
+{
+	pthread_mutex_lock(&mutex_scheduler);
+
+	if (socket_scheduler >= 0) {
+		if (send(socket_scheduler, &operacion, sizeof(int), 0) <= 0) {
+			log_error(logger, "No se pudo avisar al Kernel Scheduler");
+		}
+	}
+
+	pthread_mutex_unlock(&mutex_scheduler);
+}
+
+void eliminar_memory_stick_por_socket(int socket_stick)
+{
+	pthread_mutex_lock(&mutex_memoria);
+
+	for (int i = 0; i < list_size(memory_sticks); i++) {
+		t_memory_stick_conectado *stick = list_get(memory_sticks, i);
+
+		if (stick->socket == socket_stick) {
+			list_remove(memory_sticks, i);
+			pthread_mutex_destroy(&stick->mutex_socket);
+			free(stick);
+			break;
+		}
+	}
+
+	pthread_mutex_unlock(&mutex_memoria);
+}
+
+void monitorear_desconexion_memory_stick(int socket_stick)
+{
+	char buffer;
+
+	while (1) {
+		int bytes = recv(socket_stick, &buffer, sizeof(buffer), MSG_PEEK);
+
+		if (bytes == 0) {
+			log_error(logger, "Memory Stick desconectado. Memoria corrupta.");
+
+			eliminar_memory_stick_por_socket(socket_stick);
+			close(socket_stick);
+
+			avisar_scheduler(OP_MEMORY_CORRUPTED);
+
+			return;
+		}
+
+		if (bytes < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+
+			log_error(logger, "Error monitoreando Memory Stick. Memoria corrupta.");
+
+			eliminar_memory_stick_por_socket(socket_stick);
+			close(socket_stick);
+
+			avisar_scheduler(OP_MEMORY_CORRUPTED);
+
+			return;
+		}
+
+		usleep(100000);
+	}
+}
 
 void* atender_cliente(void *arg)
 {
@@ -511,6 +596,7 @@ void* atender_cliente(void *arg)
 		log_info(logger, "## SWAP Conectado");
 		break;
 	case OP_HANDSHAKE_SCHEDULER:
+		registrar_scheduler(socket_cliente);
 		log_info(logger, "## Kernel Scheduler Conectado - FD del socket: %d", socket_cliente);
 		break;
 	case OP_HANDSHAKE_STICK: {
@@ -523,6 +609,8 @@ void* atender_cliente(void *arg)
 		}
 
 		registrar_memory_stick(socket_cliente, tamanio_stick);
+		monitorear_desconexion_memory_stick(socket_cliente);
+
 
 		return NULL;
 	}
