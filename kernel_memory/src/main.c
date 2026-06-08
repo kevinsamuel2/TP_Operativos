@@ -26,6 +26,10 @@ static int socket_scheduler = -1;
 static pthread_mutex_t mutex_scheduler = PTHREAD_MUTEX_INITIALIZER;
 
 
+#define HUECO_NO_ENCONTRADO -1
+#define HUECO_ERROR_CONFIG -2
+
+
 
 void registrar_scheduler(int socket_cliente);
 void avisar_scheduler(int operacion);
@@ -182,19 +186,35 @@ uint32_t obtener_espacio_libre_real(void)
 // Guarda su socket, base global y tamaño en la lista memory_sticks
 // Agrega la memoria que aporta como hueco libre disponible
 // Actualiza memoria_total para que el próximo stick arranque despues
-void registrar_memory_stick(int socket_cliente, uint32_t tamanio_stick) 
+bool registrar_memory_stick(int socket_cliente, uint32_t tamanio_stick) 
 {
+	if (tamanio_stick == 0) {
+		log_error(logger, "Memory Stick con tamaño inválido: 0");
+		close(socket_cliente);
+		return false;
+	}
+
 	t_memory_stick_conectado *stick = malloc(sizeof(t_memory_stick_conectado));
 
 	if (stick == NULL) {
 		log_error(logger, "No se pudo reservar memoria para Memory Stick");
 		close(socket_cliente);
-		return;
+		return false;
 	}
 
 	pthread_mutex_init(&stick->mutex_socket, NULL);
 
 	pthread_mutex_lock(&mutex_memoria);
+
+	if (UINT32_MAX - memoria_total < tamanio_stick) {
+		pthread_mutex_unlock(&mutex_memoria);
+		pthread_mutex_destroy(&stick->mutex_socket);
+		free(stick);
+		close(socket_cliente);
+		log_error(logger, "Overflow al agregar Memory Stick. Memoria actual: %u - Tamaño stick: %u",
+				memoria_total, tamanio_stick);
+		return false;
+	}
 
 	stick->socket = socket_cliente;
 	stick->base_global = memoria_total;
@@ -209,6 +229,7 @@ void registrar_memory_stick(int socket_cliente, uint32_t tamanio_stick)
 
 	log_info(logger, "## Memory Stick de %u bytes Conectada", tamanio_stick);
 	avisar_scheduler(OP_MEMORY_ADDED);
+	return true;
 }
 
 int buscar_hueco_best_fit(uint32_t tamanio)
@@ -259,7 +280,7 @@ int seleccionar_hueco(uint32_t tamanio)
 
 	if (algoritmo == NULL) {
 		log_error(logger, "No está configurado ALLOCATION_STRATEGY");
-		return -1;
+		return HUECO_ERROR_CONFIG;
 	}
 
 	if (strcmp(algoritmo, "BEST") == 0) {
@@ -271,7 +292,7 @@ int seleccionar_hueco(uint32_t tamanio)
 	}
 
 	log_error(logger, "ALLOCATION_STRATEGY inválido: %s", algoritmo);
-	return -1;
+	return HUECO_ERROR_CONFIG;
 }
 
 uint32_t calcular_espacio_libre_sin_lock(void)
@@ -303,7 +324,19 @@ int crear_segmento_memoria(int pid, int id_segmento, uint32_t tamanio, uint32_t 
 {
 	pthread_mutex_lock(&mutex_memoria);
 
+	if (!config_has_property(config, "SEGMENT_MAX_SIZE")) {
+		log_error(logger, "No está configurado SEGMENT_MAX_SIZE");
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
 	int segment_max_size = config_get_int_value(config, "SEGMENT_MAX_SIZE");
+
+	if (segment_max_size <= 0) {
+		log_error(logger, "SEGMENT_MAX_SIZE inválido: %d", segment_max_size);
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
 
 	if (tamanio == 0 || tamanio > (uint32_t)segment_max_size) {
 		pthread_mutex_unlock(&mutex_memoria);
@@ -324,7 +357,12 @@ int crear_segmento_memoria(int pid, int id_segmento, uint32_t tamanio, uint32_t 
 
 	int indice_hueco = seleccionar_hueco(tamanio);
 
-	if (indice_hueco == -1) {
+	if (indice_hueco == HUECO_ERROR_CONFIG) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	if (indice_hueco == HUECO_NO_ENCONTRADO) {
 		uint32_t espacio_libre_total = calcular_espacio_libre_sin_lock();
 
 		pthread_mutex_unlock(&mutex_memoria);
@@ -791,9 +829,12 @@ void* atender_cliente(void *arg)
 			return NULL;
 		}
 
-		registrar_memory_stick(socket_cliente, tamanio_stick);
-		monitorear_desconexion_memory_stick(socket_cliente);
+		if (!registrar_memory_stick(socket_cliente, tamanio_stick)) 
+		{
+			return NULL;
+		}
 
+		monitorear_desconexion_memory_stick(socket_cliente);
 
 		return NULL;
 	}
