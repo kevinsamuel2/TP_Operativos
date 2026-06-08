@@ -46,6 +46,14 @@ int main(int argc, char* argv[]) {
     // CReacion del logger para futuros mensajes
     logger = log_create("swap.log", "SWAP", true, log_level_from_string(config_swap->log_level));
 
+    // Validar que BLOCK_SIZE y SWAP_FILE_SIZE sean mayores que 0 
+    if (config_swap->block_size <= 0 || config_swap->swap_file_size <= 0)
+    {
+        fprintf(stderr, "Error: BLOCK_SIZE y SWAP_FILE_SIZE deben ser mayores a 0\n");
+        liberar_recursos(config);
+        return EXIT_FAILURE;
+    }
+
    
     // Validar que el tamaño total del swap sea múltiplo del tamaño de bloque
     if (config_swap->swap_file_size % config_swap->block_size != 0) 
@@ -79,46 +87,46 @@ int main(int argc, char* argv[]) {
     }
     
     int operacion_real;
-    while (recv(socket_memoria, &operacion_real, sizeof(int), 0) > 0) 
+    while (recv_all(socket_memoria, &operacion_real, sizeof(int))) 
     {
         switch (operacion_real) 
         {
 
             case OP_WRITE_BLOCK: {
-                // recibir numero de bloque
                 int numero_bloque;
 
-                if (recv(socket_memoria, &numero_bloque, sizeof(int), MSG_WAITALL) <= 0) 
+                if (!recv_all(socket_memoria, &numero_bloque, sizeof(int))) 
                 {
                     log_error(logger, "Error recibiendo numero de bloque para escritura");
                     break;
                 }
 
-                int cantidad_bloques = config_swap->swap_file_size / config_swap->block_size;
-                // valida que el número de bloque exista dentro del archivo swap
-                if (numero_bloque < 0 || numero_bloque >= cantidad_bloques) 
-                {
-                    log_error(logger, "Numero de bloque invalido: %d", numero_bloque);
-                    break;
-                }
-
                 void* buffer = malloc(config_swap->block_size);
-                if (buffer == NULL) {
+                if (buffer == NULL) 
+                {
                     log_error(logger, "No se pudo reservar memoria para escribir el bloque %d", numero_bloque);
                     break;
                 }
 
-                if (recv(socket_memoria, buffer, config_swap->block_size, MSG_WAITALL) <= 0) 
+                if (!recv_all(socket_memoria, buffer, config_swap->block_size)) 
                 {
                     log_error(logger, "Error recibiendo contenido del bloque %d", numero_bloque);
                     free(buffer);
                     break;
                 }
 
-                int resultado = escribir_bloque(numero_bloque, buffer);
+                int resultado = SWAP_RESULT_ERROR;
 
-                // enviar resultado de la operación a Kernel Memory
-                if (send(socket_memoria, &resultado, sizeof(int), 0) <= 0) 
+                if (!bloque_valido(numero_bloque)) 
+                {
+                    log_error(logger, "Numero de bloque invalido: %d", numero_bloque);
+                }
+                else
+                {
+                    resultado = escribir_bloque(numero_bloque, buffer);
+                }
+
+                if (!send_all(socket_memoria, &resultado, sizeof(int))) 
                 {
                     log_error(logger, "Error enviando resultado de escritura a Kernel Memory");
                     free(buffer);
@@ -128,40 +136,67 @@ int main(int argc, char* argv[]) {
                 free(buffer);
                 break;
             }
-
             case OP_READ_BLOCK: {
                 int numero_bloque;
 
                 // recibe el número de bloque a leer
-                if (recv(socket_memoria, &numero_bloque, sizeof(int), MSG_WAITALL) <= 0) {
+                if (!recv_all(socket_memoria, &numero_bloque, sizeof(int))) 
+                {
                     log_error(logger, "Error recibiendo numero de bloque para lectura");
                     break;
                 }
 
-                int cantidad_bloques = config_swap->swap_file_size / config_swap->block_size;
-                // valida que el número de bloque exista dentro del archivo swap
-                if (numero_bloque < 0 || numero_bloque >= cantidad_bloques) 
+                int resultado = SWAP_RESULT_ERROR;
+                void* buffer = NULL;
+
+                if (!bloque_valido(numero_bloque)) 
                 {
                     log_error(logger, "Numero de bloque invalido: %d", numero_bloque);
+                }
+                else
+                {
+                    // lee el bloque desde el archivo swap
+                    buffer = leer_bloque(numero_bloque);
+
+                    if (buffer != NULL)
+                    {
+                        resultado = SWAP_RESULT_OK;
+                    }
+                    else
+                    {
+                        log_error(logger, "Error leyendo el bloque %d", numero_bloque);
+                    }
+                }
+
+                // primero envío el resultado de la operación
+                if (!send_all(socket_memoria, &resultado, sizeof(int))) 
+                {
+                    log_error(logger, "Error enviando resultado de lectura a Kernel Memory");
+
+                    if (buffer != NULL)
+                    {
+                        free(buffer);
+                    }
+
                     break;
                 }
 
-                // lee el bloque desde el archivo swap
-                void* buffer = leer_bloque(numero_bloque);
-                if (buffer == NULL) {
-                    log_error(logger, "Error leyendo el bloque %d", numero_bloque);
-                    break;
+                // si salió bien, recién ahí envío el contenido del bloque
+                if (resultado == SWAP_RESULT_OK)
+                {
+                    if (!send_all(socket_memoria, buffer, config_swap->block_size)) 
+                    {
+                        log_error(logger, "Error enviando el bloque %d a Kernel Memory", numero_bloque);
+                        free(buffer);
+                        break;
+                    }
                 }
 
-                
-                // envía los bytes leídos a Kernel Memory
-                if (send(socket_memoria, buffer, config_swap->block_size, 0) <= 0) {
-                    log_error(logger, "Error enviando el bloque %d a Kernel Memory", numero_bloque);
+                if (buffer != NULL)
+                {
                     free(buffer);
-                    break;
                 }
 
-                free(buffer);
                 break;
             }
             default:{
@@ -199,6 +234,7 @@ int conectar_a_memoria(){
     if (inet_pton(AF_INET, config_swap->ip_kernel_memory, &direccion_memoria.sin_addr) <= 0) 
     {
         close(socket_memoria);
+        socket_memoria = -1;
         return -1;
     }
 
@@ -206,6 +242,7 @@ int conectar_a_memoria(){
     if (connect(socket_memoria, (struct sockaddr*)&direccion_memoria, sizeof(direccion_memoria)) == -1)  // paramentros 1: es el socket creado , 2: direccion del servidor con tipo de dato casteado, 3: tamaño que tiene que leer
     { 
         close(socket_memoria);
+        socket_memoria = -1;
         return -1;
     }
 
@@ -213,12 +250,11 @@ int conectar_a_memoria(){
     log_info(logger, "## Conectado a Kernel Memory");
 
     int operacion = OP_HANDSHAKE_SWAP;
-    int resultado = send(socket_memoria, &operacion, sizeof(int), 0);
-
-    if (resultado <= 0) 
+    if (!send_all(socket_memoria, &operacion, sizeof(int))) 
     {
         log_error(logger, "Error enviando handshake a Kernel Memory");
         close(socket_memoria);
+        socket_memoria = -1;
         return -1;
     }
 
@@ -259,17 +295,17 @@ int enviar_info_inicial_swap()
 
     // Envían el mensaje y validan que se haya enviado
 
-    if (send(socket_memoria, &opcode, sizeof(uint32_t), 0) <= 0) {
+    if (!send_all(socket_memoria, &opcode, sizeof(uint32_t))) {
         free(payload);
         return -1;
     }
 
-    if (send(socket_memoria, &size_payload, sizeof(uint32_t), 0) <= 0) {
+    if (!send_all(socket_memoria, &size_payload, sizeof(uint32_t))) {
         free(payload);
         return -1;
     }
 
-    if (send(socket_memoria, payload, size_payload, 0) <= 0) {
+    if (!send_all(socket_memoria, payload, size_payload)) {
         free(payload);
         return -1;
     }
@@ -288,6 +324,7 @@ int inicializar_archivo_swap()
     if(fd_swap == -1)
     {
         log_error(logger, "No se pudo abrir o crear el archivo swap");
+        fd_swap = -1;
         return -1;
     }
 
@@ -296,6 +333,7 @@ int inicializar_archivo_swap()
     {
         log_error(logger, "No se pudo ajustar el tamaño del archivo swap");
         close(fd_swap);
+        fd_swap = -1;
         return -1;
     }
 
@@ -397,4 +435,48 @@ void liberar_recursos(t_config* config) {
         free(config_swap->puerto_kernel_memory);
         free(config_swap);
     }
+}
+
+bool bloque_valido(int numero_bloque)
+{
+    int cantidad_bloques = config_swap->swap_file_size / config_swap->block_size;
+    return numero_bloque >= 0 && numero_bloque < cantidad_bloques;
+}
+
+bool recv_all(int socket, void* buffer, size_t size)
+{
+    size_t recibidos = 0;
+
+    while (recibidos < size)
+    {
+        ssize_t resultado = recv(socket, (char*)buffer + recibidos, size - recibidos, 0);
+
+        if (resultado <= 0)
+        {
+            return false;
+        }
+
+        recibidos += resultado;
+    }
+
+    return true;
+}
+
+bool send_all(int socket, const void* buffer, size_t size)
+{
+    size_t enviados = 0;
+
+    while (enviados < size)
+    {
+        ssize_t resultado = send(socket, (char*)buffer + enviados, size - enviados, 0);
+
+        if (resultado <= 0)
+        {
+            return false;
+        }
+
+        enviados += resultado;
+    }
+
+    return true;
 }

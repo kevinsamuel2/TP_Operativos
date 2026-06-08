@@ -14,7 +14,17 @@
 #include <utils/handshakes.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdbool.h>
 
+#define SWAP_RESULT_OK 0
+#define SWAP_RESULT_ERROR -1
+
+
+
+// PROTOTIPOS 
+bool bloque_valido(int numero_bloque);
+bool recv_all(int socket, void* buffer, size_t size);
+bool send_all(int socket, const void* buffer, size_t size);
 
 // estructura con los datos leídos desde el archivo de configuración de SWAPs 
 typedef struct 
