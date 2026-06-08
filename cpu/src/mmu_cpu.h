@@ -1,23 +1,43 @@
 #ifndef MMU_CPU_H_
 #define MMU_CPU_H_
 
-#include <stdint.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef struct {
+    uint32_t id_segmento;
     uint32_t base;
     uint32_t limite;
     bool presente;
-} segmento_t;
+} t_segmento_cpu;
 
 typedef struct {
-    segmento_t *segmentos;
+    t_segmento_cpu* segmentos;
     uint32_t cantidad_segmentos;
-} tabla_segmentos_t;
+} t_tabla_segmentos_cpu;
 
-uint32_t mmu_calcular_num_segmento(uint32_t direccion_logica, uint32_t tamaño_max_segmento);
-uint32_t mmu_calcular_desplazamiento(uint32_t direccion_logica, uint32_t tamaño_max_segmento);
-bool mmu_validar_seg_fault(uint32_t desplazamiento, uint32_t tamaño_operacion, uint32_t tamaño_segmento);
-uint32_t mmu_obtener_direccion_fisica(tabla_segmentos_t *tabla_seg, uint32_t num_segmento, uint32_t desplazamiento);
+uint32_t mmu_calcular_num_segmento(
+    uint32_t direccion_logica,
+    uint32_t tamanio_max_segmento
+);
+
+uint32_t mmu_calcular_desplazamiento(
+    uint32_t direccion_logica,
+    uint32_t tamanio_max_segmento
+);
+
+bool mmu_hay_seg_fault(
+    uint32_t desplazamiento,
+    uint32_t tamanio_acceso,
+    uint32_t tamanio_segmento
+);
+
+bool mmu_traducir_direccion(
+    t_tabla_segmentos_cpu* tabla_segmentos,
+    uint32_t direccion_logica,
+    uint32_t tamanio_acceso,
+    uint32_t tamanio_max_segmento,
+    uint32_t* direccion_fisica_out
+);
 
 #endif
