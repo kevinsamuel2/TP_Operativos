@@ -36,4 +36,7 @@
 #define MEM_RESULT_SIN_ESPACIO 2
 #define MEM_RESULT_NECESITA_COMPACTACION 3
 
+// Resultados de SWAP
+#define SWAP_RESULT_OK 0
+#define SWAP_RESULT_ERROR -1
 #endif

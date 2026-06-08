@@ -18,16 +18,23 @@ static t_config *config;
 static t_log *logger;
 static int swap_block_size = 0;
 static int swap_file_size = 0;
+static int socket_swap = -1;
+static pthread_mutex_t mutex_swap = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t mutex_memoria = PTHREAD_MUTEX_INITIALIZER; // mutex para region critica de manejo de segmentos
 static uint32_t memoria_total = 0;
 static int socket_scheduler = -1;
 static pthread_mutex_t mutex_scheduler = PTHREAD_MUTEX_INITIALIZER;
 
 
+
 void registrar_scheduler(int socket_cliente);
 void avisar_scheduler(int operacion);
 void eliminar_memory_stick_por_socket(int socket_stick);
 void monitorear_desconexion_memory_stick(int socket_stick);
+void registrar_swap(int socket_cliente);
+int escribir_bloque_en_swap(int numero_bloque, void* datos);
+int leer_bloque_de_swap(int numero_bloque, void* buffer_destino);
+int recibir_info_swap(int socket_cliente);
 
 
 // es una estructura que almacena las instrucciones de un proceso
@@ -503,7 +510,12 @@ void registrar_scheduler(int socket_cliente)
 	socket_scheduler = socket_cliente;
 	pthread_mutex_unlock(&mutex_scheduler);
 }
-
+void registrar_swap(int socket_cliente)
+{
+    pthread_mutex_lock(&mutex_swap);
+    socket_swap = socket_cliente;
+    pthread_mutex_unlock(&mutex_swap);
+}
 void avisar_scheduler(int operacion)
 {
 	pthread_mutex_lock(&mutex_scheduler);
@@ -572,6 +584,169 @@ void monitorear_desconexion_memory_stick(int socket_stick)
 	}
 }
 
+int escribir_bloque_en_swap(int numero_bloque, void* datos)
+{
+    pthread_mutex_lock(&mutex_swap);
+
+    if (socket_swap < 0 || swap_block_size <= 0)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        log_error(logger, "SWAP no está conectado o no informó BLOCK_SIZE");
+        return SWAP_RESULT_ERROR;
+    }
+
+    int operacion = OP_WRITE_BLOCK;
+
+    if (send(socket_swap, &operacion, sizeof(int), 0) <= 0)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        log_error(logger, "Error enviando OP_WRITE_BLOCK a SWAP");
+        return SWAP_RESULT_ERROR;
+    }
+
+    if (send(socket_swap, &numero_bloque, sizeof(int), 0) <= 0)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        log_error(logger, "Error enviando número de bloque a SWAP");
+        return SWAP_RESULT_ERROR;
+    }
+
+    if (send(socket_swap, datos, swap_block_size, 0) <= 0)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        log_error(logger, "Error enviando contenido del bloque a SWAP");
+        return SWAP_RESULT_ERROR;
+    }
+
+    int resultado = SWAP_RESULT_ERROR;
+
+    if (recv(socket_swap, &resultado, sizeof(int), MSG_WAITALL) <= 0)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        log_error(logger, "Error recibiendo resultado de escritura desde SWAP");
+        return SWAP_RESULT_ERROR;
+    }
+
+    pthread_mutex_unlock(&mutex_swap);
+    return resultado;
+}
+int leer_bloque_de_swap(int numero_bloque, void* buffer_destino)
+{
+    pthread_mutex_lock(&mutex_swap);
+
+    if (socket_swap < 0 || swap_block_size <= 0)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        log_error(logger, "SWAP no está conectado o no informó BLOCK_SIZE");
+        return SWAP_RESULT_ERROR;
+    }
+
+    int operacion = OP_READ_BLOCK;
+
+    if (send(socket_swap, &operacion, sizeof(int), 0) <= 0)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        log_error(logger, "Error enviando OP_READ_BLOCK a SWAP");
+        return SWAP_RESULT_ERROR;
+    }
+
+    if (send(socket_swap, &numero_bloque, sizeof(int), 0) <= 0)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        log_error(logger, "Error enviando número de bloque a SWAP");
+        return SWAP_RESULT_ERROR;
+    }
+
+    int resultado = SWAP_RESULT_ERROR;
+
+    if (recv(socket_swap, &resultado, sizeof(int), MSG_WAITALL) <= 0)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        log_error(logger, "Error recibiendo resultado de lectura desde SWAP");
+        return SWAP_RESULT_ERROR;
+    }
+
+    if (resultado != SWAP_RESULT_OK)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        return resultado;
+    }
+
+    if (recv(socket_swap, buffer_destino, swap_block_size, MSG_WAITALL) <= 0)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        log_error(logger, "Error recibiendo contenido del bloque desde SWAP");
+        return SWAP_RESULT_ERROR;
+    }
+
+    pthread_mutex_unlock(&mutex_swap);
+    return SWAP_RESULT_OK;
+}
+int recibir_info_swap(int socket_cliente)
+{
+	uint32_t operacion_info;
+
+	if (recv(socket_cliente, &operacion_info, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+		log_error(logger, "Error recibiendo operación de info de SWAP");
+		return -1;
+	}
+
+	if (operacion_info != OP_INFO_SWAP) {
+		log_error(logger, "Se esperaba OP_INFO_SWAP y llegó: %u", operacion_info);
+		return -1;
+	}
+
+	uint32_t size_payload;
+
+	if (recv(socket_cliente, &size_payload, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+		log_error(logger, "Error recibiendo size_payload de SWAP");
+		return -1;
+	}
+
+	void* buffer = malloc(size_payload);
+	if (buffer == NULL) {
+		log_error(logger, "No se pudo reservar memoria para recibir info de SWAP");
+		return -1;
+	}
+
+	if (recv(socket_cliente, buffer, size_payload, MSG_WAITALL) <= 0) {
+		log_error(logger, "Error recibiendo payload de SWAP");
+		free(buffer);
+		return -1;
+	}
+
+	uint32_t block_size_recibido;
+	uint32_t swap_file_size_recibido;
+	int offset = 0;
+
+	memcpy(&block_size_recibido, (char*)buffer + offset, sizeof(uint32_t));
+	offset += sizeof(uint32_t);
+
+	memcpy(&swap_file_size_recibido, (char*)buffer + offset, sizeof(uint32_t));
+
+	swap_block_size = (int) block_size_recibido;
+	swap_file_size = (int) swap_file_size_recibido;
+
+	free(buffer);
+
+	if (swap_block_size <= 0 || swap_file_size <= 0 || swap_file_size % swap_block_size != 0)
+	{
+		log_error(logger,
+			"Info de SWAP inválida. BLOCK_SIZE=%d SWAP_FILE_SIZE=%d",
+			swap_block_size,
+			swap_file_size
+		);
+
+		swap_block_size = 0;
+		swap_file_size = 0;
+		return -1;
+	}
+
+	log_info(logger, "SWAP informó BLOCK_SIZE=%d y SWAP_FILE_SIZE=%d",
+	         swap_block_size, swap_file_size);
+
+	return 0;
+}
 void* atender_cliente(void *arg)
 {
 	int socket_cliente = *((int*)arg);
@@ -593,8 +768,16 @@ void* atender_cliente(void *arg)
 		log_info(logger, "## CPU Conectada");
 		break;
 	case OP_HANDSHAKE_SWAP:
+		registrar_swap(socket_cliente);
 		log_info(logger, "## SWAP Conectado");
-		break;
+		if (recibir_info_swap(socket_cliente) != 0) 
+		{
+			close(socket_cliente);
+			pthread_mutex_lock(&mutex_swap);
+			socket_swap = -1;
+			pthread_mutex_unlock(&mutex_swap);
+		}
+		return NULL;
 	case OP_HANDSHAKE_SCHEDULER:
 		registrar_scheduler(socket_cliente);
 		log_info(logger, "## Kernel Scheduler Conectado - FD del socket: %d", socket_cliente);
@@ -719,51 +902,7 @@ void* atender_cliente(void *arg)
 			}
 
 			break;
-		}case OP_INFO_SWAP: {
-
-			// guarda el tamaño del payload
-			uint32_t size_payload;
-
-			// recibe el tamaño del payload desde SWAP
-			if (recv(socket_cliente, &size_payload, sizeof(uint32_t), MSG_WAITALL) <= 0) {
-				log_error(logger, "Error recibiendo size_payload de SWAP");
-				break;
-			}
-
-			// reserva memoria para guardar el payload recibido
-			void* buffer = malloc(size_payload);
-			if (buffer == NULL) {
-				log_error(logger, "No se pudo reservar memoria para recibir info de SWAP");
-				break;
-			}
-
-    		// recibe el payload completo
-			if (recv(socket_cliente, buffer, size_payload, MSG_WAITALL) <= 0) {
-				log_error(logger, "Error recibiendo payload de SWAP");
-				free(buffer);
-				break;
-			}
-
-			uint32_t block_size_recibido;
-			uint32_t swap_file_size_recibido;
-			int offset = 0;
-
-			// copia el primer dato del buffer (block_size=
-			memcpy(&block_size_recibido, (char*)buffer + offset, sizeof(uint32_t));
-			offset += sizeof(uint32_t);
-
-			// copia el segundo dato del buffer (swap_file_size)
-			memcpy(&swap_file_size_recibido, (char*)buffer + offset, sizeof(uint32_t));
-
-			swap_block_size = (int) block_size_recibido;
-			swap_file_size = (int) swap_file_size_recibido;
-
-			log_info(logger, "SWAP informó BLOCK_SIZE=%d y SWAP_FILE_SIZE=%d",swap_block_size, swap_file_size);
-
-			free(buffer);
-			break;
-		}
-		case OP_READ_MEMORY_MOCK: {
+		}case OP_READ_MEMORY_MOCK: {
 		int pid;
 		int direccion_logica;
 		int tamanio;
