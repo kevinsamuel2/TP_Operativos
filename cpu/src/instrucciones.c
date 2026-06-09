@@ -1,4 +1,5 @@
 #include "instrucciones.h"
+#include "registros_cpu.h"
 
 static bool es_syscall(const char* opcode);
 static bool obtener_registro(t_registros_cpu* registros, const char* nombre, uint32_t* valor);
@@ -72,10 +73,12 @@ t_instruccion_decodificada decodificar_instruccion(const char* texto)
         instruccion.tipo = INST_JNZ;
     else if (strcmp(instruccion.opcode, "EXIT") == 0)
         instruccion.tipo = INST_EXIT;
-    else if (strcmp(instruccion.opcode, "MOV_IN") == 0 ||
-             strcmp(instruccion.opcode, "MOV_OUT") == 0 ||
-             strcmp(instruccion.opcode, "COPY_MEM") == 0)
-        instruccion.tipo = INST_PENDIENTE_MEMORIA;
+    else if (strcmp(instruccion.opcode, "MOV_IN") == 0)
+    instruccion.tipo = INST_MOV_IN;
+    else if (strcmp(instruccion.opcode, "MOV_OUT") == 0)
+    instruccion.tipo = INST_MOV_OUT;
+    else if (strcmp(instruccion.opcode, "COPY_MEM") == 0)
+    instruccion.tipo = INST_COPY_MEM;
     else if (es_syscall(instruccion.opcode))
         instruccion.tipo = INST_SYSCALL;
     else
@@ -84,8 +87,9 @@ t_instruccion_decodificada decodificar_instruccion(const char* texto)
     return instruccion;
 }
 
-t_resultado_instruccion ejecutar_instruccion(t_registros_cpu* registros, t_instruccion_decodificada instruccion, bool* pc_modificado)
+t_resultado_instruccion ejecutar_instruccion(uint32_t pid, t_registros_cpu* registros, t_instruccion_decodificada instruccion, bool* pc_modificado)
 {
+    (void)pid;
     if (registros == NULL || pc_modificado == NULL)
     {
         return RES_ERROR;
@@ -182,6 +186,9 @@ t_resultado_instruccion ejecutar_instruccion(t_registros_cpu* registros, t_instr
     case INST_SYSCALL:
         return RES_SYSCALL;
 
+    case INST_MOV_IN:
+    case INST_MOV_OUT:
+    case INST_COPY_MEM:
     case INST_PENDIENTE_MEMORIA:
     log_error(logger, "La instruccion requiere acceso a memoria: %s", instruccion.opcode);
     return RES_ERROR;
@@ -208,34 +215,10 @@ static bool es_syscall(const char* opcode)
 
 static bool obtener_registro(t_registros_cpu* registros, const char* nombre, uint32_t* valor)
 {
-    if (strcmp(nombre, "PC") == 0) { *valor = registros->pc; return true; }
-    if (strcmp(nombre, "AX") == 0) { *valor = registros->ax; return true; }
-    if (strcmp(nombre, "BX") == 0) { *valor = registros->bx; return true; }
-    if (strcmp(nombre, "CX") == 0) { *valor = registros->cx; return true; }
-    if (strcmp(nombre, "DX") == 0) { *valor = registros->dx; return true; }
-    if (strcmp(nombre, "EAX") == 0) { *valor = registros->eax; return true; }
-    if (strcmp(nombre, "EBX") == 0) { *valor = registros->ebx; return true; }
-    if (strcmp(nombre, "ECX") == 0) { *valor = registros->ecx; return true; }
-    if (strcmp(nombre, "EDX") == 0) { *valor = registros->edx; return true; }
-    if (strcmp(nombre, "SI") == 0) { *valor = registros->si; return true; }
-    if (strcmp(nombre, "DI") == 0) { *valor = registros->di; return true; }
-
-    return false;
+    return registros_obtener_valor(registros, nombre, valor);
 }
 
 static bool setear_registro(t_registros_cpu* registros, const char* nombre, uint32_t valor)
 {
-    if (strcmp(nombre, "PC") == 0) { registros->pc = valor; return true; }
-    if (strcmp(nombre, "AX") == 0) { registros->ax = (uint8_t)valor; return true; }
-    if (strcmp(nombre, "BX") == 0) { registros->bx = (uint8_t)valor; return true; }
-    if (strcmp(nombre, "CX") == 0) { registros->cx = (uint8_t)valor; return true; }
-    if (strcmp(nombre, "DX") == 0) { registros->dx = (uint8_t)valor; return true; }
-    if (strcmp(nombre, "EAX") == 0) { registros->eax = valor; return true; }
-    if (strcmp(nombre, "EBX") == 0) { registros->ebx = valor; return true; }
-    if (strcmp(nombre, "ECX") == 0) { registros->ecx = valor; return true; }
-    if (strcmp(nombre, "EDX") == 0) { registros->edx = valor; return true; }
-    if (strcmp(nombre, "SI") == 0) { registros->si = valor; return true; }
-    if (strcmp(nombre, "DI") == 0) { registros->di = valor; return true; }
-
-    return false;
+    return registros_setear_valor(registros, nombre, valor);
 }
