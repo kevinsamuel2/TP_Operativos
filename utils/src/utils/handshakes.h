@@ -30,6 +30,9 @@
 #define OP_MEMORY_ADDED 26
 #define OP_MEMORY_CORRUPTED 27
 
+#define OP_SUSPEND_PROCESS 28
+#define OP_DESUSPEND_PROCESS 29
+
 // Resultados de memoria
 #define MEM_RESULT_ERROR 0
 #define MEM_RESULT_OK 1

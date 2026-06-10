@@ -26,6 +26,10 @@ static int socket_scheduler = -1;
 static pthread_mutex_t mutex_scheduler = PTHREAD_MUTEX_INITIALIZER;
 
 
+static t_list *bloques_swap_libres = NULL;
+static pthread_mutex_t mutex_admin_swap = PTHREAD_MUTEX_INITIALIZER;
+
+
 #define HUECO_NO_ENCONTRADO -1
 #define HUECO_ERROR_CONFIG -2
 
@@ -39,6 +43,12 @@ void registrar_swap(int socket_cliente);
 int escribir_bloque_en_swap(int numero_bloque, void* datos);
 int leer_bloque_de_swap(int numero_bloque, void* buffer_destino);
 int recibir_info_swap(int socket_cliente);
+void inicializar_bloques_swap_libres(void);
+int cantidad_bloques_swap_libres(void);
+t_list* reservar_bloques_swap(int cantidad);
+void liberar_bloques_swap(t_list *bloques);
+int calcular_bloques_necesarios(uint32_t tamanio_segmento);
+
 
 
 // es una estructura que almacena las instrucciones de un proceso
@@ -46,6 +56,8 @@ typedef struct {
 	int pid;
 	t_list *instrucciones; // Lista con las instrucciones
 	t_list *tabla_segmentos; // Lista con los segmentos
+	t_list *segmentos_suspendidos;
+	bool suspendido;
 } t_proceso;
 
 static t_list *procesos_lista;
@@ -56,6 +68,13 @@ typedef struct {
 	uint32_t base;
 	uint32_t limite;
 } t_segmento;
+
+// estructura de segmento suspendido
+typedef struct {
+	int id_segmento;
+	uint32_t tamanio;
+	t_list *bloques_swap;
+} t_segmento_suspendido;
 
 // estructura para guarda un espacio libre de memoria principal.
 typedef struct {
@@ -72,6 +91,11 @@ typedef struct {
 	pthread_mutex_t mutex_socket;
 } t_memory_stick_conectado;
 static t_list *memory_sticks;
+
+t_segmento_suspendido* preparar_segmento_para_swap(t_segmento *segmento);
+void destruir_segmento_suspendido(void *segmento_suspendido_void);
+int preparar_suspension_proceso(int pid);
+int preparar_desuspension_proceso(int pid);
 
 
 t_list* cargar_instrucciones_desde_archivo(const char *ruta_archivo) {
@@ -515,6 +539,8 @@ void crear_proceso(int pid, const char *path_instrucciones) {
 	t_proceso *nuevo_proceso = malloc(sizeof(t_proceso));
 	nuevo_proceso->pid = pid;
 	nuevo_proceso->tabla_segmentos = list_create();
+	nuevo_proceso->segmentos_suspendidos = list_create();
+	nuevo_proceso->suspendido = false;
 	
 	// construye la ruta completa del archivo
 	char *scripts_basepath = config_get_string_value(config, "SCRIPTS_BASEPATH");
@@ -780,11 +806,321 @@ int recibir_info_swap(int socket_cliente)
 		return -1;
 	}
 
-	log_info(logger, "SWAP informó BLOCK_SIZE=%d y SWAP_FILE_SIZE=%d",
-	         swap_block_size, swap_file_size);
+	log_info(logger, "SWAP informó BLOCK_SIZE=%d y SWAP_FILE_SIZE=%d", swap_block_size, swap_file_size);
+
+	inicializar_bloques_swap_libres();
 
 	return 0;
 }
+
+void inicializar_bloques_swap_libres(void)
+{
+	pthread_mutex_lock(&mutex_admin_swap);
+
+	if (bloques_swap_libres != NULL) {
+		while (list_size(bloques_swap_libres) > 0) {
+			int *bloque = list_remove(bloques_swap_libres, 0);
+			free(bloque);
+		}
+	} else {
+		bloques_swap_libres = list_create();
+	}
+
+	int cantidad_bloques = swap_file_size / swap_block_size;
+
+	for (int i = 0; i < cantidad_bloques; i++) {
+		int *numero_bloque = malloc(sizeof(int));
+
+		if (numero_bloque == NULL) {
+			log_error(logger, "No se pudo reservar memoria para bloque SWAP libre");
+			continue;
+		}
+
+		*numero_bloque = i;
+		list_add(bloques_swap_libres, numero_bloque);
+	}
+
+	pthread_mutex_unlock(&mutex_admin_swap);
+
+	log_info(logger, "SWAP inicializado con %d bloques libres", cantidad_bloques);
+}
+
+int cantidad_bloques_swap_libres(void)
+{
+	pthread_mutex_lock(&mutex_admin_swap);
+
+	int cantidad = 0;
+
+	if (bloques_swap_libres != NULL) {
+		cantidad = list_size(bloques_swap_libres);
+	}
+
+	pthread_mutex_unlock(&mutex_admin_swap);
+
+	return cantidad;
+}
+
+int calcular_bloques_necesarios(uint32_t tamanio_segmento)
+{
+	if (swap_block_size <= 0) {
+		return -1;
+	}
+
+	return (tamanio_segmento + swap_block_size - 1) / swap_block_size;
+}
+
+t_list* reservar_bloques_swap(int cantidad)
+{
+	pthread_mutex_lock(&mutex_admin_swap);
+
+	if (bloques_swap_libres == NULL || list_size(bloques_swap_libres) < cantidad) {
+		pthread_mutex_unlock(&mutex_admin_swap);
+		return NULL;
+	}
+
+	t_list *bloques_reservados = list_create();
+
+	if (bloques_reservados == NULL) {
+		pthread_mutex_unlock(&mutex_admin_swap);
+		return NULL;
+	}
+
+	for (int i = 0; i < cantidad; i++) {
+		int *bloque = list_remove(bloques_swap_libres, 0);
+		list_add(bloques_reservados, bloque);
+	}
+
+	pthread_mutex_unlock(&mutex_admin_swap);
+
+	return bloques_reservados;
+}
+
+void liberar_bloques_swap(t_list *bloques)
+{
+	if (bloques == NULL) {
+		return;
+	}
+
+	pthread_mutex_lock(&mutex_admin_swap);
+
+	while (list_size(bloques) > 0) {
+		int *bloque = list_remove(bloques, 0);
+		list_add(bloques_swap_libres, bloque);
+	}
+
+	pthread_mutex_unlock(&mutex_admin_swap);
+
+	list_destroy(bloques);
+}
+t_segmento_suspendido* preparar_segmento_para_swap(t_segmento *segmento){
+	if (segmento == NULL) {
+		return NULL;
+	}
+
+	int bloques_necesarios = calcular_bloques_necesarios(segmento->limite);
+
+	if (bloques_necesarios <= 0) {
+		return NULL;
+	}
+
+	t_list *bloques = reservar_bloques_swap(bloques_necesarios);
+
+	if (bloques == NULL) {
+		log_error(logger,
+			"No hay bloques suficientes en SWAP para suspender segmento %d de tamaño %u",
+			segmento->id_segmento,
+			segmento->limite
+		);
+
+		return NULL;
+	}
+
+	t_segmento_suspendido *suspendido = malloc(sizeof(t_segmento_suspendido));
+
+	if (suspendido == NULL) {
+		liberar_bloques_swap(bloques);
+		return NULL;
+	}
+
+	suspendido->id_segmento = segmento->id_segmento;
+	suspendido->tamanio = segmento->limite;
+	suspendido->bloques_swap = bloques;
+
+	return suspendido;
+}
+
+void destruir_segmento_suspendido(void *segmento_suspendido_void)
+{
+	t_segmento_suspendido *segmento_suspendido = segmento_suspendido_void;
+
+	if (segmento_suspendido == NULL) {
+		return;
+	}
+
+	liberar_bloques_swap(segmento_suspendido->bloques_swap);
+	free(segmento_suspendido);
+}
+
+int preparar_suspension_proceso(int pid)
+{
+	pthread_mutex_lock(&mutex_memoria);
+
+	t_proceso *proceso = buscar_proceso_por_pid(pid);
+
+	if (proceso == NULL) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	if (proceso->suspendido) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	t_list *segmentos_preparados = list_create();
+
+	if (segmentos_preparados == NULL) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	for (int i = 0; i < list_size(proceso->tabla_segmentos); i++) {
+		t_segmento *segmento = list_get(proceso->tabla_segmentos, i);
+
+		t_segmento_suspendido *segmento_suspendido =
+			preparar_segmento_para_swap(segmento);
+
+		if (segmento_suspendido == NULL) {
+			list_destroy_and_destroy_elements(segmentos_preparados, destruir_segmento_suspendido);
+			pthread_mutex_unlock(&mutex_memoria);
+			return MEM_RESULT_SIN_ESPACIO;
+		}
+
+		list_add(segmentos_preparados, segmento_suspendido);
+	}
+
+	while (list_size(proceso->tabla_segmentos) > 0) {
+		t_segmento *segmento = list_remove(proceso->tabla_segmentos, 0);
+
+		agregar_hueco_libre(segmento->base, segmento->limite);
+
+		free(segmento);
+	}
+
+	while (list_size(segmentos_preparados) > 0) {
+		t_segmento_suspendido *segmento_suspendido =
+			list_remove(segmentos_preparados, 0);
+
+		list_add(proceso->segmentos_suspendidos, segmento_suspendido);
+	}
+
+	list_destroy(segmentos_preparados);
+
+	proceso->suspendido = true;
+
+	pthread_mutex_unlock(&mutex_memoria);
+
+	log_info(logger, "## PID: %d - Proceso preparado para suspensión en SWAP", pid);
+
+	return MEM_RESULT_OK;
+}
+
+
+int preparar_desuspension_proceso(int pid)
+{
+	pthread_mutex_lock(&mutex_memoria);
+
+	t_proceso *proceso = buscar_proceso_por_pid(pid);
+
+	if (proceso == NULL) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	if (!proceso->suspendido) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	t_list *segmentos_recreados = list_create();
+
+	if (segmentos_recreados == NULL) {
+		pthread_mutex_unlock(&mutex_memoria);
+		return MEM_RESULT_ERROR;
+	}
+
+	for (int i = 0; i < list_size(proceso->segmentos_suspendidos); i++) {
+		t_segmento_suspendido *segmento_suspendido =
+			list_get(proceso->segmentos_suspendidos, i);
+
+		int indice_hueco = seleccionar_hueco(segmento_suspendido->tamanio);
+
+		if (indice_hueco == HUECO_ERROR_CONFIG || indice_hueco == HUECO_NO_ENCONTRADO) {
+			for (int j = 0; j < list_size(segmentos_recreados); j++) {
+				t_segmento *segmento = list_get(segmentos_recreados, j);
+				agregar_hueco_libre(segmento->base, segmento->limite);
+				free(segmento);
+			}
+
+			list_clean(proceso->tabla_segmentos);
+			list_destroy(segmentos_recreados);
+
+			pthread_mutex_unlock(&mutex_memoria);
+			return indice_hueco == HUECO_ERROR_CONFIG ? MEM_RESULT_ERROR : MEM_RESULT_SIN_ESPACIO;
+		}
+
+		t_hueco_libre *hueco = list_get(huecos_libres, indice_hueco);
+
+		t_segmento *segmento = malloc(sizeof(t_segmento));
+
+		if (segmento == NULL) {
+			for (int j = 0; j < list_size(segmentos_recreados); j++) {
+				t_segmento *segmento_recreado = list_get(segmentos_recreados, j);
+				agregar_hueco_libre(segmento_recreado->base, segmento_recreado->limite);
+				free(segmento_recreado);
+			}
+
+			list_clean(proceso->tabla_segmentos);
+			list_destroy(segmentos_recreados);
+
+			pthread_mutex_unlock(&mutex_memoria);
+			return MEM_RESULT_ERROR;
+		}
+
+		segmento->id_segmento = segmento_suspendido->id_segmento;
+		segmento->base = hueco->base;
+		segmento->limite = segmento_suspendido->tamanio;
+
+		list_add(proceso->tabla_segmentos, segmento);
+		list_add(segmentos_recreados, segmento);
+
+		hueco->base += segmento_suspendido->tamanio;
+		hueco->tamanio -= segmento_suspendido->tamanio;
+
+		if (hueco->tamanio == 0) {
+			list_remove(huecos_libres, indice_hueco);
+			free(hueco);
+		}
+	}
+
+	while (list_size(proceso->segmentos_suspendidos) > 0) {
+		t_segmento_suspendido *segmento_suspendido =
+			list_remove(proceso->segmentos_suspendidos, 0);
+
+		destruir_segmento_suspendido(segmento_suspendido);
+	}
+
+	list_destroy(segmentos_recreados);
+
+	proceso->suspendido = false;
+
+	pthread_mutex_unlock(&mutex_memoria);
+
+	log_info(logger, "## PID: %d - Proceso preparado para des-suspensión desde SWAP", pid);
+
+	return MEM_RESULT_OK;
+}
+
 void* atender_cliente(void *arg)
 {
 	int socket_cliente = *((int*)arg);
@@ -943,63 +1279,93 @@ void* atender_cliente(void *arg)
 			}
 
 			break;
+		}case OP_SUSPEND_PROCESS: {
+			int pid;
+
+			if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
+
+			int resultado = preparar_suspension_proceso(pid);
+
+			send(socket_cliente, &resultado, sizeof(int), 0);
+
+			if (resultado == MEM_RESULT_OK) {
+				log_info(logger, "## PID: %d - Suspensión preparada correctamente", pid);
+			} else {
+				log_error(logger, "## PID: %d - Error preparando suspensión. Resultado: %d", pid, resultado);
+			}
+
+			break;
+		}case OP_DESUSPEND_PROCESS: {
+			int pid;
+
+			if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
+
+			int resultado = preparar_desuspension_proceso(pid);
+
+			send(socket_cliente, &resultado, sizeof(int), 0);
+
+			if (resultado == MEM_RESULT_OK) {
+				log_info(logger, "## PID: %d - Des-suspensión preparada correctamente", pid);
+			} else {
+				log_error(logger, "## PID: %d - Error preparando des-suspensión. Resultado: %d", pid, resultado);
+			}
+
+			break;
 		}case OP_READ_MEMORY_MOCK: {
-		int pid;
-		int direccion_logica;
-		int tamanio;
+			int pid;
+			int direccion_logica;
+			int tamanio;
 
-		if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
-		if (recv(socket_cliente, &direccion_logica, sizeof(int), MSG_WAITALL) <= 0) break;
-		if (recv(socket_cliente, &tamanio, sizeof(int), MSG_WAITALL) <= 0) break;
+			if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
+			if (recv(socket_cliente, &direccion_logica, sizeof(int), MSG_WAITALL) <= 0) break;
+			if (recv(socket_cliente, &tamanio, sizeof(int), MSG_WAITALL) <= 0) break;
 
-		int respuesta = 1; // OK
-		send(socket_cliente, &respuesta, sizeof(int), 0);
-
-		log_info(logger,
-			"## PID: %d - Lectura mock - Dir. Lógica: %d - Tamaño: %d - OK",
-			pid,
-			direccion_logica,
-			tamanio
-		);
-
-		break;
-	}
-
-	case OP_WRITE_MEMORY_MOCK: {
-		int pid;
-		int direccion_logica;
-		int tamanio;
-
-		if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
-		if (recv(socket_cliente, &direccion_logica, sizeof(int), MSG_WAITALL) <= 0) break;
-		if (recv(socket_cliente, &tamanio, sizeof(int), MSG_WAITALL) <= 0) break;
-
-		char* buffer = malloc(tamanio);
-		if (buffer == NULL) {
-			int respuesta = 0;
+			int respuesta = 1; // OK
 			send(socket_cliente, &respuesta, sizeof(int), 0);
-			break;
-		}
 
-		if (recv(socket_cliente, buffer, tamanio, MSG_WAITALL) <= 0) {
+			log_info(logger,
+				"## PID: %d - Lectura mock - Dir. Lógica: %d - Tamaño: %d - OK",
+				pid,
+				direccion_logica,
+				tamanio
+			);
+
+			break;
+		}case OP_WRITE_MEMORY_MOCK: {
+			int pid;
+			int direccion_logica;
+			int tamanio;
+
+			if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
+			if (recv(socket_cliente, &direccion_logica, sizeof(int), MSG_WAITALL) <= 0) break;
+			if (recv(socket_cliente, &tamanio, sizeof(int), MSG_WAITALL) <= 0) break;
+
+			char* buffer = malloc(tamanio);
+			if (buffer == NULL) {
+				int respuesta = 0;
+				send(socket_cliente, &respuesta, sizeof(int), 0);
+				break;
+			}
+
+			if (recv(socket_cliente, buffer, tamanio, MSG_WAITALL) <= 0) {
+				free(buffer);
+				break;
+			}
+
 			free(buffer);
+
+			int respuesta = 1; // OK
+			send(socket_cliente, &respuesta, sizeof(int), 0);
+
+			log_info(logger,
+				"## PID: %d - Escritura mock - Dir. Lógica: %d - Tamaño: %d - OK",
+				pid,
+				direccion_logica,
+				tamanio
+			);
+
 			break;
 		}
-
-		free(buffer);
-
-		int respuesta = 1; // OK
-		send(socket_cliente, &respuesta, sizeof(int), 0);
-
-		log_info(logger,
-			"## PID: %d - Escritura mock - Dir. Lógica: %d - Tamaño: %d - OK",
-			pid,
-			direccion_logica,
-			tamanio
-		);
-
-		break;
-	}
 		default:
 			log_error(logger, "Operación desconocida: %d", operacion_real);
 			break;
