@@ -68,6 +68,11 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(
             return CICLO_SYSCALL;
         }
 
+        if (resultado == RES_SEG_FAULT)
+        {
+            return CICLO_SEG_FAULT;
+        }
+
         if (resultado == RES_ERROR)
         {
             return CICLO_ERROR;

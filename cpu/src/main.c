@@ -1,6 +1,7 @@
 #include "cpu.h"
 #include "instrucciones.h"
 #include "ciclo_instruccion.h"
+#include "mmu_cpu.h"
 
 // Variables globales
 t_log* logger;
@@ -79,8 +80,10 @@ int main(int argc, char* argv[])
 
     t_registros_cpu registros;
     inicializar_registros(&registros);
+    mmu_cpu_deshabilitar();
 
     log_info(logger, "Registros inicializados");
+    log_info(logger, "MMU preparada");
 
     esperar_procesos_del_scheduler(&registros);
 
@@ -244,6 +247,11 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
         {
             enviar_resultado_a_scheduler(OP_CPU_QUANTUM_EXCEEDED, pid, registros->pc);
         }
+        else if (resultado == CICLO_SEG_FAULT)
+        {
+            log_error(logger, "SEG_FAULT informado al Kernel Scheduler - PID: %u - PC: %u", pid, registros->pc);
+            enviar_resultado_a_scheduler(OP_CPU_ERROR, pid, registros->pc);
+        }
         else
         {
             enviar_resultado_a_scheduler(OP_CPU_ERROR, pid, registros->pc);
@@ -357,6 +365,8 @@ static int enviar_syscall_a_scheduler(uint32_t pid, uint32_t pc, t_instruccion_d
 
 void liberar_recursos_cpu(void)
 {
+    mmu_cpu_limpiar();
+
     if (socket_kernel_scheduler >= 0)
     {
         close(socket_kernel_scheduler);

@@ -40,4 +40,21 @@ bool mmu_traducir_direccion(
     uint32_t* direccion_fisica_out
 );
 
+void mmu_cpu_deshabilitar(void);
+void mmu_cpu_limpiar(void);
+
+bool mmu_cpu_configurar_tabla(
+    uint32_t tamanio_max_segmento,
+    t_segmento_cpu* segmentos,
+    uint32_t cantidad_segmentos
+);
+
+bool mmu_cpu_esta_habilitada(void);
+
+bool mmu_cpu_traducir_direccion_actual(
+    uint32_t direccion_logica,
+    uint32_t tamanio_acceso,
+    uint32_t* direccion_fisica_out
+);
+
 #endif

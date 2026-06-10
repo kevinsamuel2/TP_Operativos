@@ -78,10 +78,11 @@ int solicitar_espacio_libre_mock(int* espacio_out)
 int solicitar_lectura_memoria_mock(
     uint32_t pid,
     uint32_t direccion_logica,
-    uint32_t tamanio
+    uint32_t tamanio,
+    void* buffer_out
 )
 {
-    if (socket_kernel_memory < 0)
+    if (socket_kernel_memory < 0 || buffer_out == NULL)
     {
         return -1;
     }
@@ -118,7 +119,17 @@ int solicitar_lectura_memoria_mock(
         return -1;
     }
 
-    return respuesta == 1 ? 0 : -1;
+    if (respuesta != 1)
+    {
+        return -1;
+    }
+
+    if (recv(socket_kernel_memory, buffer_out, tamanio, MSG_WAITALL) <= 0)
+    {
+        return -1;
+    }
+
+    return 0;
 }
 
 int solicitar_escritura_memoria_mock(

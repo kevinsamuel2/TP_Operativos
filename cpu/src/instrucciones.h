@@ -24,7 +24,8 @@ typedef enum
     RES_CONTINUAR,
     RES_FIN_PROCESO,
     RES_SYSCALL,
-    RES_ERROR
+    RES_ERROR,
+    RES_SEG_FAULT
 } t_resultado_instruccion;
 
 typedef struct
@@ -37,6 +38,12 @@ typedef struct
 
 void inicializar_registros(t_registros_cpu* registros);
 t_instruccion_decodificada decodificar_instruccion(const char* texto);
-t_resultado_instruccion ejecutar_instruccion(uint32_t pid, t_registros_cpu* registros, t_instruccion_decodificada instruccion, bool* pc_modificado);
+
+t_resultado_instruccion ejecutar_instruccion(
+    uint32_t pid,
+    t_registros_cpu* registros,
+    t_instruccion_decodificada instruccion,
+    bool* pc_modificado
+);
 
 #endif
