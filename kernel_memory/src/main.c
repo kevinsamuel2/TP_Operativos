@@ -92,6 +92,13 @@ typedef struct {
 } t_memory_stick_conectado;
 static t_list *memory_sticks;
 
+typedef struct {
+    t_memory_stick_conectado *stick;
+    uint32_t offset_en_stick;
+    uint32_t tamanio_a_transferir;
+} t_rango_stick;
+
+
 t_segmento_suspendido* preparar_segmento_para_swap(t_segmento *segmento);
 void destruir_segmento_suspendido(void *segmento_suspendido_void);
 int preparar_suspension_proceso(int pid);
@@ -1121,6 +1128,320 @@ int preparar_desuspension_proceso(int pid)
 	return MEM_RESULT_OK;
 }
 
+
+/* Encuentra los Memory Sticks que contienen la dirección física solicitada
+ * Retorna una lista de t_rango_stick con los detalles de cada transferencia
+ */
+t_list* mapear_direccion_a_sticks(uint32_t dir_fisica, uint32_t tamanio)
+{
+    t_list *rangos = list_create();
+    if (rangos == NULL) {
+        log_error(logger, "Error creando lista de rangos para mapeo");
+        return NULL;
+    }
+
+    uint32_t pos_actual = 0;
+    uint32_t dir_actual = dir_fisica;
+    uint32_t tamanio_restante = tamanio;
+
+    while (tamanio_restante > 0) {
+        t_memory_stick_conectado *stick_encontrado = NULL;
+        uint32_t offset_en_stick = 0;
+        uint32_t tamanio_disponible = 0;
+
+        // Buscar el stick que contiene la dirección actual
+        for (int i = 0; i < list_size(memory_sticks); i++) {
+            t_memory_stick_conectado *stick = list_get(memory_sticks, i);
+
+            uint32_t base = stick->base_global;
+            uint32_t limite = stick->base_global + stick->tamanio;
+
+            if (dir_actual >= base && dir_actual < limite) {
+                stick_encontrado = stick;
+                offset_en_stick = dir_actual - base;
+                tamanio_disponible = limite - dir_actual;
+                break;
+            }
+        }
+
+        if (stick_encontrado == NULL) {
+            log_error(logger, "Dirección física %u no pertenece a ningún Memory Stick", dir_actual);
+            while (list_size(rangos) > 0) {
+                t_rango_stick *rango = list_remove(rangos, 0);
+                free(rango);
+            }
+            list_destroy(rangos);
+            return NULL;
+        }
+
+        // Calcular cuánto podemos transferir en este stick
+        uint32_t tamanio_a_transferir = (tamanio_restante < tamanio_disponible) 
+            ? tamanio_restante 
+            : tamanio_disponible;
+
+        t_rango_stick *rango = malloc(sizeof(t_rango_stick));
+        if (rango == NULL) {
+            log_error(logger, "Error asignando memoria para rango de stick");
+            while (list_size(rangos) > 0) {
+                t_rango_stick *r = list_remove(rangos, 0);
+                free(r);
+            }
+            list_destroy(rangos);
+            return NULL;
+        }
+
+        rango->stick = stick_encontrado;
+        rango->offset_en_stick = offset_en_stick;
+        rango->tamanio_a_transferir = tamanio_a_transferir;
+
+        list_add(rangos, rango);
+
+        pos_actual += tamanio_a_transferir;
+        dir_actual += tamanio_a_transferir;
+        tamanio_restante -= tamanio_a_transferir;
+    }
+
+    return rangos;
+}
+
+/**
+ * Lee datos de los Memory Sticks según los rangos mapeados
+ * Retorna un buffer consolidado con todos los datos leídos
+ */
+int leer_desde_sticks(t_list *rangos, void *buffer_destino, uint32_t tamanio_total)
+{
+    if (rangos == NULL || buffer_destino == NULL || list_size(rangos) == 0) {
+        return MEM_RESULT_ERROR;
+    }
+
+    uint32_t pos_buffer = 0;
+
+    for (int i = 0; i < list_size(rangos); i++) {
+        t_rango_stick *rango = list_get(rangos, i);
+
+        if (rango->stick->socket < 0) {
+            log_error(logger, "Socket del Memory Stick no válido");
+            return MEM_RESULT_ERROR;
+        }
+        
+        pthread_mutex_lock(&rango->stick->mutex_socket);
+
+        int operacion = OP_READ_MEMORY_MOCK;
+        
+        if (send(rango->stick->socket, &operacion, sizeof(int), 0) <= 0) {
+            pthread_mutex_unlock(&rango->stick->mutex_socket);
+            log_error(logger, "Error enviando OP_READ_MEMORY_MOCK al Memory Stick");
+            return MEM_RESULT_ERROR;
+        }
+
+        if (send(rango->stick->socket, &rango->offset_en_stick, sizeof(uint32_t), 0) <= 0) {
+            pthread_mutex_unlock(&rango->stick->mutex_socket);
+            log_error(logger, "Error enviando offset al Memory Stick");
+            return MEM_RESULT_ERROR;
+        }
+
+        if (send(rango->stick->socket, &rango->tamanio_a_transferir, sizeof(uint32_t), 0) <= 0) {
+            pthread_mutex_unlock(&rango->stick->mutex_socket);
+            log_error(logger, "Error enviando tamaño de lectura al Memory Stick");
+            return MEM_RESULT_ERROR;
+        }
+
+        // Recibir resultado de la operación
+        int resultado_lectura = MEM_RESULT_ERROR;
+        if (recv(rango->stick->socket, &resultado_lectura, sizeof(int), MSG_WAITALL) <= 0) {
+            pthread_mutex_unlock(&rango->stick->mutex_socket);
+            log_error(logger, "Error recibiendo resultado de lectura del Memory Stick");
+            return MEM_RESULT_ERROR;
+        }
+
+        if (resultado_lectura != MEM_RESULT_OK) {
+            pthread_mutex_unlock(&rango->stick->mutex_socket);
+            log_error(logger, "Memory Stick reportó error en lectura: %d", resultado_lectura);
+            return MEM_RESULT_ERROR;
+        }
+
+        // Recibir los datos leídos
+        void *buffer_parcial = (char*)buffer_destino + pos_buffer;
+        
+        if (recv(rango->stick->socket, buffer_parcial, rango->tamanio_a_transferir, MSG_WAITALL) <= 0) {
+            pthread_mutex_unlock(&rango->stick->mutex_socket);
+            log_error(logger, "Error recibiendo datos del Memory Stick");
+            return MEM_RESULT_ERROR;
+        }
+
+        pthread_mutex_unlock(&rango->stick->mutex_socket);
+
+        pos_buffer += rango->tamanio_a_transferir;
+    }
+
+    return MEM_RESULT_OK;
+}
+
+/**
+ * Escribe datos en los Memory Sticks según los rangos mapeados
+ */
+int escribir_en_sticks(t_list *rangos, void *buffer_origen, uint32_t tamanio_total)
+{
+    if (rangos == NULL || buffer_origen == NULL || list_size(rangos) == 0) {
+        return MEM_RESULT_ERROR;
+    }
+
+    uint32_t pos_buffer = 0;  // posición actual en el buffer de origen
+
+    for (int i = 0; i < list_size(rangos); i++) {
+        t_rango_stick *rango = list_get(rangos, i);
+
+        if (rango->stick->socket < 0) {
+            log_error(logger, "Socket del Memory Stick no válido");
+            return MEM_RESULT_ERROR;
+        }
+
+        // Construir protocolo de escritura del Memory Stick
+        // Formato esperado: OP_WRITE_MEMORY | offset | tamanio | datos
+        
+        pthread_mutex_lock(&rango->stick->mutex_socket);
+
+        int operacion = OP_WRITE_MEMORY;
+        
+        if (send(rango->stick->socket, &operacion, sizeof(int), 0) <= 0) {
+            pthread_mutex_unlock(&rango->stick->mutex_socket);
+            log_error(logger, "Error enviando OP_WRITE_MEMORY al Memory Stick");
+            return MEM_RESULT_ERROR;
+        }
+
+        if (send(rango->stick->socket, &rango->offset_en_stick, sizeof(uint32_t), 0) <= 0) {
+            pthread_mutex_unlock(&rango->stick->mutex_socket);
+            log_error(logger, "Error enviando offset al Memory Stick");
+            return MEM_RESULT_ERROR;
+        }
+
+        if (send(rango->stick->socket, &rango->tamanio_a_transferir, sizeof(uint32_t), 0) <= 0) {
+            pthread_mutex_unlock(&rango->stick->mutex_socket);
+            log_error(logger, "Error enviando tamaño de escritura al Memory Stick");
+            return MEM_RESULT_ERROR;
+        }
+
+        // Enviar los datos a escribir
+        void *buffer_parcial = (char*)buffer_origen + pos_buffer;
+        
+        if (send(rango->stick->socket, buffer_parcial, rango->tamanio_a_transferir, 0) <= 0) {
+            pthread_mutex_unlock(&rango->stick->mutex_socket);
+            log_error(logger, "Error enviando datos al Memory Stick");
+            return MEM_RESULT_ERROR;
+        }
+
+        // Recibir confirmación de la operación
+        int resultado_escritura = MEM_RESULT_ERROR;
+        if (recv(rango->stick->socket, &resultado_escritura, sizeof(int), MSG_WAITALL) <= 0) {
+            pthread_mutex_unlock(&rango->stick->mutex_socket);
+            log_error(logger, "Error recibiendo confirmación de escritura del Memory Stick");
+            return MEM_RESULT_ERROR;
+        }
+
+        pthread_mutex_unlock(&rango->stick->mutex_socket);
+
+        if (resultado_escritura != MEM_RESULT_OK) {
+            log_error(logger, "Memory Stick reportó error en escritura: %d", resultado_escritura);
+            return MEM_RESULT_ERROR;
+        }
+
+        pos_buffer += rango->tamanio_a_transferir;
+    }
+
+    return MEM_RESULT_OK;
+}
+
+/**
+ * Función para liberar la lista de rangos de stick
+ */
+void liberar_rangos_sticks(t_list *rangos)
+{
+    if (rangos == NULL) {
+        return;
+    }
+
+    while (list_size(rangos) > 0) {
+        t_rango_stick *rango = list_remove(rangos, 0);
+        free(rango);
+    }
+
+    list_destroy(rangos);
+}
+
+/**
+ * Lee memoria de los Memory Sticks
+ */
+int leer_memoria(int pid, uint32_t dir_fisica, uint32_t tamanio, void *buffer_destino)
+{
+    if (buffer_destino == NULL || tamanio == 0) {
+        log_error(logger, "Parámetros inválidos para lectura de memoria");
+        return MEM_RESULT_ERROR;
+    }
+
+    pthread_mutex_lock(&mutex_memoria);
+
+    // Mapear la dirección física a los Memory Sticks correspondientes
+    t_list *rangos = mapear_direccion_a_sticks(dir_fisica, tamanio);
+
+    pthread_mutex_unlock(&mutex_memoria);
+
+    if (rangos == NULL) {
+        log_error(logger, "## PID: %d - Error mapeando dirección física %u", pid, dir_fisica);
+        return MEM_RESULT_ERROR;
+    }
+
+    // Realizar las lecturas consolidadas
+    int resultado = leer_desde_sticks(rangos, buffer_destino, tamanio);
+
+    liberar_rangos_sticks(rangos);
+
+    if (resultado == MEM_RESULT_OK) {
+        log_info(logger, "## PID: %d - Lectura - Dir. Física: %u - Tamaño: %u", 
+            pid, dir_fisica, tamanio);
+    } else {
+        log_error(logger, "## PID: %d - Error en lectura - Dir. Física: %u", pid, dir_fisica);
+    }
+
+    return resultado;
+}
+
+/**
+ * Escribe memoria en los Memory Sticks
+ */
+int escribir_memoria(int pid, uint32_t dir_fisica, uint32_t tamanio, void *buffer_origen)
+{
+    if (buffer_origen == NULL || tamanio == 0) {
+        log_error(logger, "Parámetros inválidos para escritura de memoria");
+        return MEM_RESULT_ERROR;
+    }
+
+    pthread_mutex_lock(&mutex_memoria);
+
+    // Mapear la dirección física a los Memory Sticks correspondientes
+    t_list *rangos = mapear_direccion_a_sticks(dir_fisica, tamanio);
+
+    pthread_mutex_unlock(&mutex_memoria);
+
+    if (rangos == NULL) {
+        log_error(logger, "## PID: %d - Error mapeando dirección física %u", pid, dir_fisica);
+        return MEM_RESULT_ERROR;
+    }
+
+    // Realizar las escrituras consolidadas
+    int resultado = escribir_en_sticks(rangos, buffer_origen, tamanio);
+
+    liberar_rangos_sticks(rangos);
+
+    if (resultado == MEM_RESULT_OK) {
+        log_info(logger, "## PID: %d - Escritura - Dir. Física: %u - Tamaño: %u", 
+            pid, dir_fisica, tamanio);
+    } else {
+        log_error(logger, "## PID: %d - Error en escritura - Dir. Física: %u", pid, dir_fisica);
+    }
+
+    return resultado;
+}
+
 void* atender_cliente(void *arg)
 {
 	int socket_cliente = *((int*)arg);
@@ -1312,60 +1633,60 @@ void* atender_cliente(void *arg)
 
 			break;
 		}case OP_READ_MEMORY_MOCK: {
-			int pid;
-			int direccion_logica;
-			int tamanio;
+            int pid;
+            int direccion_fisica;
+            int tamanio;
 
-			if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
-			if (recv(socket_cliente, &direccion_logica, sizeof(int), MSG_WAITALL) <= 0) break;
-			if (recv(socket_cliente, &tamanio, sizeof(int), MSG_WAITALL) <= 0) break;
+            if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
+            if (recv(socket_cliente, &direccion_fisica, sizeof(int), MSG_WAITALL) <= 0) break;
+            if (recv(socket_cliente, &tamanio, sizeof(int), MSG_WAITALL) <= 0) break;
 
-			int respuesta = 1; // OK
-			send(socket_cliente, &respuesta, sizeof(int), 0);
+            void *buffer = malloc(tamanio);
+            if (buffer == NULL) {
+                int respuesta = MEM_RESULT_ERROR;
+                send(socket_cliente, &respuesta, sizeof(int), 0);
+                break;
+            }
 
-			log_info(logger,
-				"## PID: %d - Lectura mock - Dir. Lógica: %d - Tamaño: %d - OK",
-				pid,
-				direccion_logica,
-				tamanio
-			);
+            int resultado = leer_memoria(pid, (uint32_t)direccion_fisica, (uint32_t)tamanio, buffer);
+            
+            send(socket_cliente, &resultado, sizeof(int), 0);
+            
+            if (resultado == MEM_RESULT_OK) {
+                send(socket_cliente, buffer, tamanio, 0);
+            }
 
-			break;
-		}case OP_WRITE_MEMORY_MOCK: {
-			int pid;
-			int direccion_logica;
-			int tamanio;
+            free(buffer);
+            break;
+        }
+        case OP_WRITE_MEMORY_MOCK: {
+            int pid;
+            int direccion_fisica;
+            int tamanio;
 
-			if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
-			if (recv(socket_cliente, &direccion_logica, sizeof(int), MSG_WAITALL) <= 0) break;
-			if (recv(socket_cliente, &tamanio, sizeof(int), MSG_WAITALL) <= 0) break;
+            if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
+            if (recv(socket_cliente, &direccion_fisica, sizeof(int), MSG_WAITALL) <= 0) break;
+            if (recv(socket_cliente, &tamanio, sizeof(int), MSG_WAITALL) <= 0) break;
 
-			char* buffer = malloc(tamanio);
-			if (buffer == NULL) {
-				int respuesta = 0;
-				send(socket_cliente, &respuesta, sizeof(int), 0);
-				break;
-			}
+            char *buffer = malloc(tamanio);
+            if (buffer == NULL) {
+                int respuesta = MEM_RESULT_ERROR;
+                send(socket_cliente, &respuesta, sizeof(int), 0);
+                break;
+            }
 
-			if (recv(socket_cliente, buffer, tamanio, MSG_WAITALL) <= 0) {
-				free(buffer);
-				break;
-			}
+            if (recv(socket_cliente, buffer, tamanio, MSG_WAITALL) <= 0) {
+                free(buffer);
+                break;
+            }
 
-			free(buffer);
+            int resultado = escribir_memoria(pid, (uint32_t)direccion_fisica, (uint32_t)tamanio, buffer);
+            
+            send(socket_cliente, &resultado, sizeof(int), 0);
 
-			int respuesta = 1; // OK
-			send(socket_cliente, &respuesta, sizeof(int), 0);
-
-			log_info(logger,
-				"## PID: %d - Escritura mock - Dir. Lógica: %d - Tamaño: %d - OK",
-				pid,
-				direccion_logica,
-				tamanio
-			);
-
-			break;
-		}
+            free(buffer);
+            break;
+        }
 		default:
 			log_error(logger, "Operación desconocida: %d", operacion_real);
 			break;
