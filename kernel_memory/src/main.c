@@ -1301,11 +1301,11 @@ int escribir_en_sticks(t_list *rangos, void *buffer_origen, uint32_t tamanio_tot
         
         pthread_mutex_lock(&rango->stick->mutex_socket);
 
-        int operacion = OP_WRITE_MEMORY;
+        int operacion = OP_WRITE_MEMORY_MOCK;
         
         if (send(rango->stick->socket, &operacion, sizeof(int), 0) <= 0) {
             pthread_mutex_unlock(&rango->stick->mutex_socket);
-            log_error(logger, "Error enviando OP_WRITE_MEMORY al Memory Stick");
+            log_error(logger, "Error enviando OP_WRITE_MEMORY_MOCK al Memory Stick");
             return MEM_RESULT_ERROR;
         }
 
