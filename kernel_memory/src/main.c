@@ -33,7 +33,9 @@ static pthread_mutex_t mutex_admin_swap = PTHREAD_MUTEX_INITIALIZER;
 #define HUECO_NO_ENCONTRADO -1
 #define HUECO_ERROR_CONFIG -2
 
-
+#define STICK_OP_ESCRITURA 1
+#define STICK_OP_LECTURA 2
+#define STICK_RESPUESTA_OK 0
 
 void registrar_scheduler(int socket_cliente);
 void avisar_scheduler(int operacion);
@@ -48,6 +50,8 @@ int cantidad_bloques_swap_libres(void);
 t_list* reservar_bloques_swap(int cantidad);
 void liberar_bloques_swap(t_list *bloques);
 int calcular_bloques_necesarios(uint32_t tamanio_segmento);
+int leer_memoria(int pid, uint32_t dir_fisica, uint32_t tamanio, void *buffer_destino);
+int escribir_memoria(int pid, uint32_t dir_fisica, uint32_t tamanio, void *buffer_origen);
 
 
 
@@ -72,6 +76,7 @@ typedef struct {
 // estructura de segmento suspendido
 typedef struct {
 	int id_segmento;
+	uint32_t base_original;
 	uint32_t tamanio;
 	t_list *bloques_swap;
 } t_segmento_suspendido;
@@ -103,6 +108,8 @@ t_segmento_suspendido* preparar_segmento_para_swap(t_segmento *segmento);
 void destruir_segmento_suspendido(void *segmento_suspendido_void);
 int preparar_suspension_proceso(int pid);
 int preparar_desuspension_proceso(int pid);
+int copiar_segmento_a_swap(int pid, t_segmento_suspendido *segmento_suspendido);
+int copiar_segmento_desde_swap(int pid, t_segmento_suspendido *segmento_suspendido, uint32_t base_destino);
 
 
 t_list* cargar_instrucciones_desde_archivo(const char *ruta_archivo) {
@@ -728,25 +735,10 @@ int leer_bloque_de_swap(int numero_bloque, void* buffer_destino)
         return SWAP_RESULT_ERROR;
     }
 
-    int resultado = SWAP_RESULT_ERROR;
-
-    if (recv(socket_swap, &resultado, sizeof(int), MSG_WAITALL) <= 0)
-    {
-        pthread_mutex_unlock(&mutex_swap);
-        log_error(logger, "Error recibiendo resultado de lectura desde SWAP");
-        return SWAP_RESULT_ERROR;
-    }
-
-    if (resultado != SWAP_RESULT_OK)
-    {
-        pthread_mutex_unlock(&mutex_swap);
-        return resultado;
-    }
-
     if (recv(socket_swap, buffer_destino, swap_block_size, MSG_WAITALL) <= 0)
     {
         pthread_mutex_unlock(&mutex_swap);
-        log_error(logger, "Error recibiendo contenido del bloque desde SWAP");
+        log_error(logger, "Error recibiendo bloque desde SWAP");
         return SWAP_RESULT_ERROR;
     }
 
@@ -950,6 +942,7 @@ t_segmento_suspendido* preparar_segmento_para_swap(t_segmento *segmento){
 	}
 
 	suspendido->id_segmento = segmento->id_segmento;
+	suspendido->base_original = segmento->base;
 	suspendido->tamanio = segmento->limite;
 	suspendido->bloques_swap = bloques;
 
@@ -966,6 +959,158 @@ void destruir_segmento_suspendido(void *segmento_suspendido_void)
 
 	liberar_bloques_swap(segmento_suspendido->bloques_swap);
 	free(segmento_suspendido);
+}
+
+int copiar_segmento_a_swap(int pid, t_segmento_suspendido *segmento_suspendido)
+{
+	if (segmento_suspendido == NULL || segmento_suspendido->tamanio == 0) {
+		return MEM_RESULT_ERROR;
+	}
+
+	void *buffer_segmento = malloc(segmento_suspendido->tamanio);
+
+	if (buffer_segmento == NULL) {
+		log_error(logger, "No se pudo reservar buffer para suspender segmento %d",
+			segmento_suspendido->id_segmento);
+		return MEM_RESULT_ERROR;
+	}
+
+	int resultado_lectura = leer_memoria(
+		pid,
+		segmento_suspendido->base_original,
+		segmento_suspendido->tamanio,
+		buffer_segmento
+	);
+
+	if (resultado_lectura != MEM_RESULT_OK) {
+		free(buffer_segmento);
+		log_error(logger, "No se pudo leer memoria para suspender segmento %d",
+			segmento_suspendido->id_segmento);
+		return MEM_RESULT_ERROR;
+	}
+
+	uint32_t bytes_copiados = 0;
+
+	for (int i = 0; i < list_size(segmento_suspendido->bloques_swap); i++) {
+		int *numero_bloque = list_get(segmento_suspendido->bloques_swap, i);
+
+		void *buffer_bloque = calloc(1, swap_block_size);
+
+		if (buffer_bloque == NULL) {
+			free(buffer_segmento);
+			return MEM_RESULT_ERROR;
+		}
+
+		uint32_t bytes_restantes = segmento_suspendido->tamanio - bytes_copiados;
+		uint32_t bytes_a_copiar = bytes_restantes < (uint32_t)swap_block_size
+			? bytes_restantes
+			: (uint32_t)swap_block_size;
+
+		memcpy(
+			buffer_bloque,
+			(char*)buffer_segmento + bytes_copiados,
+			bytes_a_copiar
+		);
+
+		int resultado_escritura = escribir_bloque_en_swap(*numero_bloque, buffer_bloque);
+
+		free(buffer_bloque);
+
+		if (resultado_escritura != SWAP_RESULT_OK) {
+			free(buffer_segmento);
+			log_error(logger, "No se pudo escribir bloque %d en SWAP", *numero_bloque);
+			return MEM_RESULT_ERROR;
+		}
+
+		bytes_copiados += bytes_a_copiar;
+	}
+
+	free(buffer_segmento);
+
+	log_info(logger,
+		"## PID: %d - Segmento %d copiado a SWAP - Tamaño: %u",
+		pid,
+		segmento_suspendido->id_segmento,
+		segmento_suspendido->tamanio
+	);
+
+	return MEM_RESULT_OK;
+}
+
+int copiar_segmento_desde_swap(int pid, t_segmento_suspendido *segmento_suspendido, uint32_t base_destino)
+{
+	if (segmento_suspendido == NULL || segmento_suspendido->tamanio == 0) {
+		return MEM_RESULT_ERROR;
+	}
+
+	void *buffer_segmento = malloc(segmento_suspendido->tamanio);
+
+	if (buffer_segmento == NULL) {
+		log_error(logger, "No se pudo reservar buffer para des-suspender segmento %d",
+			segmento_suspendido->id_segmento);
+		return MEM_RESULT_ERROR;
+	}
+
+	uint32_t bytes_copiados = 0;
+
+	for (int i = 0; i < list_size(segmento_suspendido->bloques_swap); i++) {
+		int *numero_bloque = list_get(segmento_suspendido->bloques_swap, i);
+
+		void *buffer_bloque = malloc(swap_block_size);
+
+		if (buffer_bloque == NULL) {
+			free(buffer_segmento);
+			return MEM_RESULT_ERROR;
+		}
+
+		int resultado_lectura = leer_bloque_de_swap(*numero_bloque, buffer_bloque);
+
+		if (resultado_lectura != SWAP_RESULT_OK) {
+			free(buffer_bloque);
+			free(buffer_segmento);
+			log_error(logger, "No se pudo leer bloque %d desde SWAP", *numero_bloque);
+			return MEM_RESULT_ERROR;
+		}
+
+		uint32_t bytes_restantes = segmento_suspendido->tamanio - bytes_copiados;
+		uint32_t bytes_a_copiar = bytes_restantes < (uint32_t)swap_block_size
+			? bytes_restantes
+			: (uint32_t)swap_block_size;
+
+		memcpy(
+			(char*)buffer_segmento + bytes_copiados,
+			buffer_bloque,
+			bytes_a_copiar
+		);
+
+		free(buffer_bloque);
+
+		bytes_copiados += bytes_a_copiar;
+	}
+
+	int resultado_escritura = escribir_memoria(
+		pid,
+		base_destino,
+		segmento_suspendido->tamanio,
+		buffer_segmento
+	);
+
+	free(buffer_segmento);
+
+	if (resultado_escritura != MEM_RESULT_OK) {
+		log_error(logger, "No se pudo escribir segmento %d en memoria principal",
+			segmento_suspendido->id_segmento);
+		return MEM_RESULT_ERROR;
+	}
+
+	log_info(logger,
+		"## PID: %d - Segmento %d restaurado desde SWAP - Tamaño: %u",
+		pid,
+		segmento_suspendido->id_segmento,
+		segmento_suspendido->tamanio
+	);
+
+	return MEM_RESULT_OK;
 }
 
 int preparar_suspension_proceso(int pid)
@@ -1006,6 +1151,30 @@ int preparar_suspension_proceso(int pid)
 		list_add(segmentos_preparados, segmento_suspendido);
 	}
 
+	pthread_mutex_unlock(&mutex_memoria);
+
+	for (int i = 0; i < list_size(segmentos_preparados); i++) {
+		t_segmento_suspendido *segmento_suspendido =
+			list_get(segmentos_preparados, i);
+
+		int resultado_copia = copiar_segmento_a_swap(pid, segmento_suspendido);
+
+		if (resultado_copia != MEM_RESULT_OK) {
+			list_destroy_and_destroy_elements(segmentos_preparados, destruir_segmento_suspendido);
+			return MEM_RESULT_ERROR;
+		}
+	}
+
+	pthread_mutex_lock(&mutex_memoria);
+
+	proceso = buscar_proceso_por_pid(pid);
+
+	if (proceso == NULL || proceso->suspendido) {
+		pthread_mutex_unlock(&mutex_memoria);
+		list_destroy_and_destroy_elements(segmentos_preparados, destruir_segmento_suspendido);
+		return MEM_RESULT_ERROR;
+	}
+
 	while (list_size(proceso->tabla_segmentos) > 0) {
 		t_segmento *segmento = list_remove(proceso->tabla_segmentos, 0);
 
@@ -1027,7 +1196,7 @@ int preparar_suspension_proceso(int pid)
 
 	pthread_mutex_unlock(&mutex_memoria);
 
-	log_info(logger, "## PID: %d - Proceso preparado para suspensión en SWAP", pid);
+	log_info(logger, "## PID: %d - Proceso suspendido en SWAP", pid);
 
 	return MEM_RESULT_OK;
 }
@@ -1050,8 +1219,17 @@ int preparar_desuspension_proceso(int pid)
 	}
 
 	t_list *segmentos_recreados = list_create();
+	t_list *segmentos_suspendidos_a_copiar = list_create();
 
-	if (segmentos_recreados == NULL) {
+	if (segmentos_recreados == NULL || segmentos_suspendidos_a_copiar == NULL) {
+		if (segmentos_recreados != NULL) {
+			list_destroy(segmentos_recreados);
+		}
+
+		if (segmentos_suspendidos_a_copiar != NULL) {
+			list_destroy(segmentos_suspendidos_a_copiar);
+		}
+
 		pthread_mutex_unlock(&mutex_memoria);
 		return MEM_RESULT_ERROR;
 	}
@@ -1071,6 +1249,7 @@ int preparar_desuspension_proceso(int pid)
 
 			list_clean(proceso->tabla_segmentos);
 			list_destroy(segmentos_recreados);
+			list_destroy(segmentos_suspendidos_a_copiar);
 
 			pthread_mutex_unlock(&mutex_memoria);
 			return indice_hueco == HUECO_ERROR_CONFIG ? MEM_RESULT_ERROR : MEM_RESULT_SIN_ESPACIO;
@@ -1089,6 +1268,7 @@ int preparar_desuspension_proceso(int pid)
 
 			list_clean(proceso->tabla_segmentos);
 			list_destroy(segmentos_recreados);
+			list_destroy(segmentos_suspendidos_a_copiar);
 
 			pthread_mutex_unlock(&mutex_memoria);
 			return MEM_RESULT_ERROR;
@@ -1100,6 +1280,7 @@ int preparar_desuspension_proceso(int pid)
 
 		list_add(proceso->tabla_segmentos, segmento);
 		list_add(segmentos_recreados, segmento);
+		list_add(segmentos_suspendidos_a_copiar, segmento_suspendido);
 
 		hueco->base += segmento_suspendido->tamanio;
 		hueco->tamanio -= segmento_suspendido->tamanio;
@@ -1110,6 +1291,60 @@ int preparar_desuspension_proceso(int pid)
 		}
 	}
 
+	pthread_mutex_unlock(&mutex_memoria);
+
+	for (int i = 0; i < list_size(segmentos_recreados); i++) {
+		t_segmento *segmento_recreado = list_get(segmentos_recreados, i);
+		t_segmento_suspendido *segmento_suspendido =
+			list_get(segmentos_suspendidos_a_copiar, i);
+
+		int resultado_copia = copiar_segmento_desde_swap(
+			pid,
+			segmento_suspendido,
+			segmento_recreado->base
+		);
+
+		if (resultado_copia != MEM_RESULT_OK) {
+			pthread_mutex_lock(&mutex_memoria);
+
+			proceso = buscar_proceso_por_pid(pid);
+
+			if (proceso != NULL) {
+				for (int j = 0; j < list_size(segmentos_recreados); j++) {
+					t_segmento *segmento = list_get(segmentos_recreados, j);
+
+					for (int k = 0; k < list_size(proceso->tabla_segmentos); k++) {
+						if (list_get(proceso->tabla_segmentos, k) == segmento) {
+							list_remove(proceso->tabla_segmentos, k);
+							break;
+						}
+					}
+
+					agregar_hueco_libre(segmento->base, segmento->limite);
+					free(segmento);
+				}
+			}
+
+			pthread_mutex_unlock(&mutex_memoria);
+
+			list_destroy(segmentos_recreados);
+			list_destroy(segmentos_suspendidos_a_copiar);
+
+			return MEM_RESULT_ERROR;
+		}
+	}
+
+	pthread_mutex_lock(&mutex_memoria);
+
+	proceso = buscar_proceso_por_pid(pid);
+
+	if (proceso == NULL || !proceso->suspendido) {
+		pthread_mutex_unlock(&mutex_memoria);
+		list_destroy(segmentos_recreados);
+		list_destroy(segmentos_suspendidos_a_copiar);
+		return MEM_RESULT_ERROR;
+	}
+
 	while (list_size(proceso->segmentos_suspendidos) > 0) {
 		t_segmento_suspendido *segmento_suspendido =
 			list_remove(proceso->segmentos_suspendidos, 0);
@@ -1117,13 +1352,14 @@ int preparar_desuspension_proceso(int pid)
 		destruir_segmento_suspendido(segmento_suspendido);
 	}
 
-	list_destroy(segmentos_recreados);
-
 	proceso->suspendido = false;
 
 	pthread_mutex_unlock(&mutex_memoria);
 
-	log_info(logger, "## PID: %d - Proceso preparado para des-suspensión desde SWAP", pid);
+	list_destroy(segmentos_recreados);
+	list_destroy(segmentos_suspendidos_a_copiar);
+
+	log_info(logger, "## PID: %d - Proceso des-suspendido desde SWAP", pid);
 
 	return MEM_RESULT_OK;
 }
@@ -1226,11 +1462,11 @@ int leer_desde_sticks(t_list *rangos, void *buffer_destino, uint32_t tamanio_tot
         
         pthread_mutex_lock(&rango->stick->mutex_socket);
 
-        int operacion = OP_READ_MEMORY_MOCK;
+        uint32_t  operacion = STICK_OP_LECTURA;
         
-        if (send(rango->stick->socket, &operacion, sizeof(int), 0) <= 0) {
+        if (send(rango->stick->socket, &operacion, sizeof(uint32_t), 0) <= 0) {
             pthread_mutex_unlock(&rango->stick->mutex_socket);
-            log_error(logger, "Error enviando OP_READ_MEMORY_MOCK al Memory Stick");
+            log_error(logger, "Error enviando STICK_OP_LECTURA al Memory Stick");
             return MEM_RESULT_ERROR;
         }
 
@@ -1247,18 +1483,36 @@ int leer_desde_sticks(t_list *rangos, void *buffer_destino, uint32_t tamanio_tot
         }
 
         // Recibir resultado de la operación
-        int resultado_lectura = MEM_RESULT_ERROR;
-        if (recv(rango->stick->socket, &resultado_lectura, sizeof(int), MSG_WAITALL) <= 0) {
-            pthread_mutex_unlock(&rango->stick->mutex_socket);
-            log_error(logger, "Error recibiendo resultado de lectura del Memory Stick");
-            return MEM_RESULT_ERROR;
-        }
+        uint32_t resultado_lectura = 0;
 
-        if (resultado_lectura != MEM_RESULT_OK) {
-            pthread_mutex_unlock(&rango->stick->mutex_socket);
-            log_error(logger, "Memory Stick reportó error en lectura: %d", resultado_lectura);
-            return MEM_RESULT_ERROR;
-        }
+		if (recv(rango->stick->socket, &resultado_lectura, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+			pthread_mutex_unlock(&rango->stick->mutex_socket);
+			log_error(logger, "Error recibiendo resultado de lectura del Memory Stick");
+			return MEM_RESULT_ERROR;
+		}
+
+		if (resultado_lectura != STICK_RESPUESTA_OK) {
+			pthread_mutex_unlock(&rango->stick->mutex_socket);
+			log_error(logger, "Memory Stick reportó error en lectura: %u", resultado_lectura);
+			return MEM_RESULT_ERROR;
+		}
+		uint32_t tamanio_recibido = 0;
+
+		if (recv(rango->stick->socket, &tamanio_recibido, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+			pthread_mutex_unlock(&rango->stick->mutex_socket);
+			log_error(logger, "Error recibiendo tamaño leído del Memory Stick");
+			return MEM_RESULT_ERROR;
+		}
+
+		if (tamanio_recibido != rango->tamanio_a_transferir) {
+			pthread_mutex_unlock(&rango->stick->mutex_socket);
+			log_error(logger,
+				"Tamaño leído inesperado desde Memory Stick. Esperado: %u - Recibido: %u",
+				rango->tamanio_a_transferir,
+				tamanio_recibido
+			);
+			return MEM_RESULT_ERROR;
+		}
 
         // Recibir los datos leídos
         void *buffer_parcial = (char*)buffer_destino + pos_buffer;
@@ -1286,7 +1540,7 @@ int escribir_en_sticks(t_list *rangos, void *buffer_origen, uint32_t tamanio_tot
         return MEM_RESULT_ERROR;
     }
 
-    uint32_t pos_buffer = 0;  // posición actual en el buffer de origen
+    uint32_t pos_buffer = 0;
 
     for (int i = 0; i < list_size(rangos); i++) {
         t_rango_stick *rango = list_get(rangos, i);
@@ -1296,16 +1550,13 @@ int escribir_en_sticks(t_list *rangos, void *buffer_origen, uint32_t tamanio_tot
             return MEM_RESULT_ERROR;
         }
 
-        // Construir protocolo de escritura del Memory Stick
-        // Formato esperado: OP_WRITE_MEMORY | offset | tamanio | datos
-        
         pthread_mutex_lock(&rango->stick->mutex_socket);
 
-        int operacion = OP_WRITE_MEMORY_MOCK;
-        
-        if (send(rango->stick->socket, &operacion, sizeof(int), 0) <= 0) {
+        uint32_t operacion = STICK_OP_ESCRITURA;
+
+        if (send(rango->stick->socket, &operacion, sizeof(uint32_t), 0) <= 0) {
             pthread_mutex_unlock(&rango->stick->mutex_socket);
-            log_error(logger, "Error enviando OP_WRITE_MEMORY_MOCK al Memory Stick");
+            log_error(logger, "Error enviando STICK_OP_ESCRITURA al Memory Stick");
             return MEM_RESULT_ERROR;
         }
 
@@ -1321,18 +1572,17 @@ int escribir_en_sticks(t_list *rangos, void *buffer_origen, uint32_t tamanio_tot
             return MEM_RESULT_ERROR;
         }
 
-        // Enviar los datos a escribir
         void *buffer_parcial = (char*)buffer_origen + pos_buffer;
-        
+
         if (send(rango->stick->socket, buffer_parcial, rango->tamanio_a_transferir, 0) <= 0) {
             pthread_mutex_unlock(&rango->stick->mutex_socket);
             log_error(logger, "Error enviando datos al Memory Stick");
             return MEM_RESULT_ERROR;
         }
 
-        // Recibir confirmación de la operación
-        int resultado_escritura = MEM_RESULT_ERROR;
-        if (recv(rango->stick->socket, &resultado_escritura, sizeof(int), MSG_WAITALL) <= 0) {
+        uint32_t resultado_escritura = 0;
+
+        if (recv(rango->stick->socket, &resultado_escritura, sizeof(uint32_t), MSG_WAITALL) <= 0) {
             pthread_mutex_unlock(&rango->stick->mutex_socket);
             log_error(logger, "Error recibiendo confirmación de escritura del Memory Stick");
             return MEM_RESULT_ERROR;
@@ -1340,8 +1590,8 @@ int escribir_en_sticks(t_list *rangos, void *buffer_origen, uint32_t tamanio_tot
 
         pthread_mutex_unlock(&rango->stick->mutex_socket);
 
-        if (resultado_escritura != MEM_RESULT_OK) {
-            log_error(logger, "Memory Stick reportó error en escritura: %d", resultado_escritura);
+        if (resultado_escritura != STICK_RESPUESTA_OK) {
+            log_error(logger, "Memory Stick reportó error en escritura: %u", resultado_escritura);
             return MEM_RESULT_ERROR;
         }
 
