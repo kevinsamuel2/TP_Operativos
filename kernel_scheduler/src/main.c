@@ -1910,15 +1910,16 @@ static t_pcb* buscar_pcb_en_cola(t_queue* cola, uint32_t pid) {
         return NULL;
     }
 
-    t_list* copia = queue_elements(cola);
-    for (int i = 0; i < list_size(copia); i++) {
-        t_pcb* pcb = list_get(copia, i);
+    //t_list* copia = queue_elements(cola);
+    t_list* elementos = cola->elements;
+    for (int i = 0; i < list_size(elementos); i++) {
+        t_pcb* pcb = list_get(elementos, i);
         if (pcb != NULL && pcb->pid == pid) {
-            list_destroy(copia);
+            //list_destroy(copia);
             return pcb;
         }
     }
-    list_destroy(copia);
+    //list_destroy(copia);
     return NULL;
 }
 
