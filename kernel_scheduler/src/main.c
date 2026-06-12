@@ -1049,6 +1049,21 @@ static int enviar_proceso_a_cpu(t_pcb* pcb) {
         return -1;
     }
 
+    uint32_t quantum = 0;
+
+    if (config_kernel->planification_algorithm == PLAN_RR) {
+        quantum = pcb->quantum_restante > 0 ? pcb->quantum_restante : config_kernel->rr_quantum;
+    } else if (config_kernel->planification_algorithm == PLAN_CMN &&
+               config_kernel->algoritmos_por_cola != NULL &&
+               prioridad_en_rango(pcb->prioridad) &&
+               config_kernel->algoritmos_por_cola[pcb->prioridad] == COLA_RR) {
+        quantum = pcb->quantum_restante > 0 ? pcb->quantum_restante : config_kernel->rr_quantum;
+    }
+
+    if (send(socket_cpu, &quantum, sizeof(uint32_t), 0) <= 0) {
+        return -1;
+    }
+
     return 0;
 }
 
