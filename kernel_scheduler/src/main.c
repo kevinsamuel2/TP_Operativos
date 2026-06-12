@@ -125,6 +125,7 @@ static t_pcb* buscar_pcb_por_pid(uint32_t pid);
 static void registrar_cambio_prioridad(t_pcb* pcb, uint32_t prioridad_anterior);
 static bool hay_proceso_mayor_prioridad_ready(t_pcb* pcb_en_exec);
 static void* hilo_aging_cmn(void* arg);
+static int solicitar_compactacion_memoria(void);
 
 /** Nombres de estado según el enunciado (logs obligatorios). */
 static const char* estado_para_log(estado_proceso e) {
@@ -860,6 +861,32 @@ static int eliminar_segmento_en_memoria(uint32_t pid, uint32_t id_segmento) {
     return resultado;
 }
 
+static int solicitar_compactacion_memoria(void)
+{
+    if (socket_kernel_memory < 0) {
+        return MEM_RESULT_ERROR;
+    }
+
+    int operacion = OP_COMPACT_MEMORY;
+    int resultado = MEM_RESULT_ERROR;
+
+    pthread_mutex_lock(&mutex_socket_kernel_memory);
+
+    if (send(socket_kernel_memory, &operacion, sizeof(int), 0) <= 0) {
+        pthread_mutex_unlock(&mutex_socket_kernel_memory);
+        return MEM_RESULT_ERROR;
+    }
+
+    if (recv(socket_kernel_memory, &resultado, sizeof(int), MSG_WAITALL) <= 0) {
+        pthread_mutex_unlock(&mutex_socket_kernel_memory);
+        return MEM_RESULT_ERROR;
+    }
+
+    pthread_mutex_unlock(&mutex_socket_kernel_memory);
+
+    return resultado;
+}
+
 static int enviar_operacion_memoria_pid(int operacion, uint32_t pid, int* resultado) {
     if (socket_kernel_memory < 0 || resultado == NULL) {
         return -1;
@@ -1207,7 +1234,7 @@ static void manejar_syscall(t_pcb* pcb, const char* nombre_syscall, const char* 
     if (strcmp(nombre_syscall, "MEM_ALLOC") == 0) {
         if (!solo_digitos(arg1) || !solo_digitos(arg2)) {
             log_error(logger, "MEM_ALLOC invalido para PID %u. Argumentos: %s %s",
-                      pcb->pid, arg1, arg2);
+                    pcb->pid, arg1, arg2);
         } else {
             uint32_t id_segmento = (uint32_t)atoi(arg1);
             uint32_t tamanio     = (uint32_t)atoi(arg2);
@@ -1216,24 +1243,51 @@ static void manejar_syscall(t_pcb* pcb, const char* nombre_syscall, const char* 
 
             int resultado = crear_segmento_en_memoria(pcb->pid, id_segmento, tamanio, &base, &limite);
 
-            if (resultado == MEM_RESULT_OK) {
-                log_info(logger,
-                         "## (%u) MEM_ALLOC OK - Segmento: %u - Base: %u - Limite: %u",
-                         pcb->pid, id_segmento, base, limite);
-            } else if (resultado == MEM_RESULT_SIN_ESPACIO) {
-                log_error(logger,
-                          "## (%u) MEM_ALLOC sin espacio - Segmento: %u - Tamaño: %u",
-                          pcb->pid, id_segmento, tamanio);
-            } else if (resultado == MEM_RESULT_NECESITA_COMPACTACION) {
-                log_error(logger,
-                          "## (%u) MEM_ALLOC requiere compactacion - Segmento: %u - Tamaño: %u",
-                          pcb->pid, id_segmento, tamanio);
-            } else {
-                log_error(logger,
-                          "## (%u) MEM_ALLOC error - Segmento: %u - Tamaño: %u",
-                          pcb->pid, id_segmento, tamanio);
+            if (resultado == MEM_RESULT_NECESITA_COMPACTACION) {
+                log_info(logger, "## Inicio de compactación");
+
+                int resultado_compactacion = solicitar_compactacion_memoria();
+
+                if (resultado_compactacion == MEM_RESULT_OK) {
+                    log_info(logger, "## Fin de compactación");
+
+                    base = 0;
+                    limite = 0;
+
+                    resultado = crear_segmento_en_memoria(pcb->pid, id_segmento, tamanio, &base, &limite);
+                } else {
+                    log_error(logger, "## Error durante compactación");
+                    resultado = MEM_RESULT_ERROR;
+                }
+            }
+
+            switch (resultado) {
+                case MEM_RESULT_OK:
+                    log_info(logger,
+                            "## (%u) MEM_ALLOC OK - Segmento: %u - Base: %u - Limite: %u",
+                            pcb->pid, id_segmento, base, limite);
+                    break;
+
+                case MEM_RESULT_SIN_ESPACIO:
+                    log_error(logger,
+                            "## (%u) MEM_ALLOC sin espacio - Segmento: %u - Tamaño: %u",
+                            pcb->pid, id_segmento, tamanio);
+                    break;
+
+                case MEM_RESULT_NECESITA_COMPACTACION:
+                    log_error(logger,
+                            "## (%u) MEM_ALLOC requiere compactacion pero no se pudo resolver - Segmento: %u - Tamaño: %u",
+                            pcb->pid, id_segmento, tamanio);
+                    break;
+
+                default:
+                    log_error(logger,
+                            "## (%u) MEM_ALLOC error - Segmento: %u - Tamaño: %u",
+                            pcb->pid, id_segmento, tamanio);
+                    break;
             }
         }
+
         *bloqueo = false;
         *finalizo = false;
         return;
@@ -1247,6 +1301,7 @@ static void manejar_syscall(t_pcb* pcb, const char* nombre_syscall, const char* 
             int resultado = eliminar_segmento_en_memoria(pcb->pid, id_segmento);
             if (resultado == MEM_RESULT_OK) {
                 log_info(logger, "## (%u) MEM_FREE OK - Segmento: %u", pcb->pid, id_segmento);
+                intentar_desuspender_procesos();
             } else {
                 log_error(logger, "## (%u) MEM_FREE error - Segmento: %u", pcb->pid, id_segmento);
             }
