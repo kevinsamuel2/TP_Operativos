@@ -42,4 +42,12 @@
 // Resultados de SWAP
 #define SWAP_RESULT_OK 0
 #define SWAP_RESULT_ERROR -1
+
+
+#define OP_IO_SLEEP 10
+#define OP_IO_STDOUT 11
+#define OP_IO_STDIN 12
+#define OP_IO_ACK 20
+#define OP_IO_STDIN_RESULT 21
+
 #endif

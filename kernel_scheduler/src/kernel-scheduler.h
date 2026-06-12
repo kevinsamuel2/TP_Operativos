@@ -46,7 +46,8 @@ typedef struct {
     uint32_t pid;
     estado_proceso estado;
     uint32_t prioridad;
-    time_t tiempo_suspendido; // Timestamp cuando fue suspendido
+    uint32_t prioridad_original;
+    time_t tiempo_suspendido;
     uint32_t program_counter;
     uint32_t quantum_restante;
     time_t tiempo_llegada_new;
