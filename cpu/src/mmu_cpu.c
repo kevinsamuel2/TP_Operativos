@@ -138,18 +138,24 @@ bool mmu_cpu_configurar_tabla(
     uint32_t cantidad_segmentos
 )
 {
-    if (tamanio_max_segmento == 0 ||
-        segmentos == NULL ||
-        cantidad_segmentos == 0) {
+    if (tamanio_max_segmento == 0) {
         return false;
     }
 
-    t_segmento_cpu* copia_segmentos = malloc(sizeof(t_segmento_cpu) * cantidad_segmentos);
-    if (copia_segmentos == NULL) {
-        return false;
-    }
+    t_segmento_cpu* copia_segmentos = NULL;
 
-    memcpy(copia_segmentos, segmentos, sizeof(t_segmento_cpu) * cantidad_segmentos);
+    if (cantidad_segmentos > 0) {
+        if (segmentos == NULL) {
+            return false;
+        }
+
+        copia_segmentos = malloc(sizeof(t_segmento_cpu) * cantidad_segmentos);
+        if (copia_segmentos == NULL) {
+            return false;
+        }
+
+        memcpy(copia_segmentos, segmentos, sizeof(t_segmento_cpu) * cantidad_segmentos);
+    }
 
     mmu_cpu_deshabilitar();
 
