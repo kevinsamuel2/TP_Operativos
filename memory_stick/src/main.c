@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "memory_stick.h"
@@ -21,11 +22,13 @@
 t_config *config = NULL;
 t_log *logger = NULL;
 void *memoria_principal = NULL;
+uint32_t tamanio_memoria = 0;
 int socket_kernel_memory = -1;
 uint32_t memory_delay = 0;
 char *ip_kernel_memory = NULL;
 char *puerto_kernel_memory = NULL;
 char *puerto_escucha = NULL;
+pthread_mutex_t mutex_memoria = PTHREAD_MUTEX_INITIALIZER;
 
 void report_error(const char *mensaje)
 {
@@ -57,18 +60,21 @@ void cargar_config(const char *config_path)
     ip_kernel_memory = config_get_string_value(config, "IP_KERNEL_MEMORY");
     puerto_kernel_memory = config_get_string_value(config, "PUERTO_KERNEL_MEMORY");
     puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
+    char *log_level_str = config_get_string_value(config, "LOG_LEVEL");
     char *delay_str = config_get_string_value(config, "MEMORY_DELAY");
 
-    if (ip_kernel_memory == NULL || puerto_kernel_memory == NULL || puerto_escucha == NULL || delay_str == NULL) {
+    if (log_level_str == NULL || ip_kernel_memory == NULL || puerto_kernel_memory == NULL ||
+        puerto_escucha == NULL || delay_str == NULL) {
         fprintf(stderr, "[STICK] Falta una clave obligatoria en la configuración. Requiere: LOG_LEVEL, MEMORY_DELAY, IP_KERNEL_MEMORY, PUERTO_KERNEL_MEMORY, PUERTO_ESCUCHA\n");
         config_destroy(config);
         exit(EXIT_FAILURE);
     }
 
     errno = 0;
-    unsigned long delay = strtoul(delay_str, NULL, 10);
-    if (errno != 0 || delay == 0) {
-        fprintf(stderr, "[STICK] MEMORY_DELAY debe ser un número válido mayor a 0\n");
+    char *endptr = NULL;
+    unsigned long delay = strtoul(delay_str, &endptr, 10);
+    if (errno != 0 || endptr == delay_str || *endptr != '\0' || delay > UINT32_MAX) {
+        fprintf(stderr, "[STICK] MEMORY_DELAY debe ser un número válido\n");
         config_destroy(config);
         exit(EXIT_FAILURE);
     }
@@ -100,11 +106,15 @@ void reservar_memoria(const char *tamanio_str)
         fprintf(stderr, "[STICK] <tamanio_memoria> debe ser un número entero positivo\n");
         exit(EXIT_FAILURE);
     }
-
+    if (tamanio > UINT32_MAX) {
+        fprintf(stderr, "[STICK] <tamanio_memoria> no puede superar %u bytes\n", UINT32_MAX);
+        exit(EXIT_FAILURE);
+    }
     memoria_principal = malloc((size_t)tamanio);
     if (memoria_principal == NULL) {
         report_error("[STICK] Error al reservar memoria");
     }
+    tamanio_memoria = (uint32_t)tamanio;
 }
 
 int conectar_a_kernel_memory(void)
@@ -122,8 +132,222 @@ int conectar_a_kernel_memory(void)
         return -1;
     }
 
+    for (struct addrinfo *rp = result; rp != NULL; rp = rp->ai_next) {
+        socket_cliente = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (socket_cliente == -1) {
+            continue;
+        }
+
+        if (connect(socket_cliente, rp->ai_addr, rp->ai_addrlen) == 0) {
+            break;
+        }
+
+        close(socket_cliente);
+        socket_cliente = -1;
+    }
+
+    freeaddrinfo(result);
+    return socket_cliente;
+}
+
+void conectar_a_kernel_memory(void)
+{
+    socket_kernel_memory = crear_conexion(ip_kernel_memory, puerto_kernel_memory);
+    if (socket_kernel_memory < 0) {
+        report_error("[STICK] Error conectando con Kernel Memory");
+    }
+
+    enviar_handshake_kernel_memory();
     log_info(logger, "## Conectado a Kernel Memory");
     return 0;
+}
+
+void enviar_handshake_kernel_memory(void)
+{
+    uint32_t handshake = OP_HANDSHAKE_MEMORY_STICK;
+
+    if (enviar_todo(socket_kernel_memory, &handshake, sizeof(handshake)) != 0 ||
+        enviar_todo(socket_kernel_memory, &tamanio_memoria, sizeof(tamanio_memoria)) != 0) {
+        report_error("[STICK] Error enviando handshake a Kernel Memory");
+    }
+}
+
+void iniciar_atencion_kernel_memory(void)
+{
+    pthread_t thread_kernel_memory;
+    if (pthread_create(&thread_kernel_memory, NULL, atender_kernel_memory, NULL) != 0) {
+        report_error("[STICK] Error creando hilo para Kernel Memory");
+    }
+    pthread_detach(thread_kernel_memory);
+}
+
+int recibir_todo(int socket, void *buffer, size_t tamanio)
+{
+    size_t recibido_total = 0;
+
+    while (recibido_total < tamanio) {
+        ssize_t recibido = recv(socket, (char *)buffer + recibido_total, tamanio - recibido_total, 0);
+        if (recibido <= 0) {
+            return -1;
+        }
+        recibido_total += (size_t)recibido;
+    }
+    return 0;
+}
+
+int enviar_todo(int socket, const void *buffer, size_t tamanio)
+{
+    size_t enviado_total = 0;
+
+    while (enviado_total < tamanio) {
+        ssize_t enviado = send(socket, (const char *)buffer + enviado_total, tamanio - enviado_total, 0);
+        if (enviado <= 0) {
+            return -1;
+        }
+        enviado_total += (size_t)enviado;
+    }
+    return 0;
+}
+
+static int direccion_valida(uint32_t direccion, uint32_t tamanio)
+{
+    return direccion <= tamanio_memoria && tamanio <= tamanio_memoria - direccion;
+}
+
+static void aplicar_retardo_memoria(void)
+{
+    struct timespec retardo;
+    retardo.tv_sec = memory_delay / 1000;
+    retardo.tv_nsec = (long)(memory_delay % 1000) * 1000000L;
+
+    while (nanosleep(&retardo, &retardo) == -1 && errno == EINTR) {
+    }
+}
+
+static int enviar_estado(int socket, uint32_t estado)
+{
+    return enviar_todo(socket, &estado, sizeof(estado));
+}
+
+int atender_escritura(int socket)
+{
+    uint32_t direccion = 0;
+    uint32_t tamanio = 0;
+
+    if (recibir_todo(socket, &direccion, sizeof(direccion)) != 0 ||
+        recibir_todo(socket, &tamanio, sizeof(tamanio)) != 0) {
+        return -1;
+    }
+
+    if (!direccion_valida(direccion, tamanio)) {
+        log_error(logger, "[STICK] Escritura fuera de rango. Direccion=%u Tamanio=%u Memoria=%u",
+                  direccion, tamanio, tamanio_memoria);
+        aplicar_retardo_memoria();
+        return enviar_estado(socket, RESPUESTA_ERROR);
+    }
+
+    void *contenido = malloc(tamanio);
+    if (contenido == NULL && tamanio > 0) {
+        log_error(logger, "[STICK] No se pudo reservar buffer para escritura");
+        aplicar_retardo_memoria();
+        return enviar_estado(socket, RESPUESTA_ERROR);
+    }
+
+    if (recibir_todo(socket, contenido, tamanio) != 0) {
+        free(contenido);
+        return -1;
+    }
+
+    if (tamanio > 0) {
+        pthread_mutex_lock(&mutex_memoria);
+        memcpy((char *)memoria_principal + direccion, contenido, tamanio);
+        pthread_mutex_unlock(&mutex_memoria);
+    }
+    free(contenido);
+
+    log_info(logger, "## Escritura de %u bytes", tamanio);
+    aplicar_retardo_memoria();
+    return enviar_estado(socket, RESPUESTA_OK);
+}
+
+int atender_lectura(int socket)
+{
+    uint32_t direccion = 0;
+    uint32_t tamanio = 0;
+
+    if (recibir_todo(socket, &direccion, sizeof(direccion)) != 0 ||
+        recibir_todo(socket, &tamanio, sizeof(tamanio)) != 0) {
+        return -1;
+    }
+
+    if (!direccion_valida(direccion, tamanio)) {
+        log_error(logger, "[STICK] Lectura fuera de rango. Direccion=%u Tamanio=%u Memoria=%u",
+                  direccion, tamanio, tamanio_memoria);
+        aplicar_retardo_memoria();
+        return enviar_estado(socket, RESPUESTA_ERROR);
+    }
+
+    void *contenido = malloc(tamanio);
+    if (contenido == NULL && tamanio > 0) {
+        log_error(logger, "[STICK] No se pudo reservar buffer para lectura");
+        aplicar_retardo_memoria();
+        return enviar_estado(socket, RESPUESTA_ERROR);
+    }
+
+    if (tamanio > 0) {
+        pthread_mutex_lock(&mutex_memoria);
+        memcpy(contenido, (char *)memoria_principal + direccion, tamanio);
+        pthread_mutex_unlock(&mutex_memoria);
+    }
+
+    log_info(logger, "## Lectura de %u bytes", tamanio);
+    aplicar_retardo_memoria();
+
+    uint32_t estado = RESPUESTA_OK;
+    if (enviar_todo(socket, &estado, sizeof(estado)) != 0 ||
+        enviar_todo(socket, &tamanio, sizeof(tamanio)) != 0 ||
+        enviar_todo(socket, contenido, tamanio) != 0) {
+        free(contenido);
+        return -1;
+    }
+    free(contenido);
+    return 0;
+}
+
+int atender_operaciones_memoria(int socket, const char *origen)
+{
+    while (1) {
+        uint32_t operacion = 0;
+        if (recibir_todo(socket, &operacion, sizeof(operacion)) != 0) {
+            break;
+        }
+        int resultado = 0;
+        switch (operacion) {
+            case OP_ESCRITURA:
+                resultado = atender_escritura(socket);
+                break;
+            case OP_LECTURA:
+                resultado = atender_lectura(socket);
+                break;
+            default:
+                log_error(logger, "[STICK] Operacion desconocida recibida desde %s: %u", origen, operacion);
+                resultado = enviar_estado(socket, RESPUESTA_ERROR);
+                break;
+        }
+        if (resultado != 0) {
+            break;
+        }
+    }
+
+    return 0;
+}
+
+void *atender_kernel_memory(void *arg)
+{
+    atender_operaciones_memoria(socket_kernel_memory, "Kernel Memory");
+    close(socket_kernel_memory);
+    socket_kernel_memory = -1;
+    return NULL;
 }
 
 void *atender_cpu(void *arg)
@@ -144,6 +368,7 @@ void *atender_cpu(void *arg)
     }
 
     log_info(logger, "## CPU %d Conectada", cpu_id);
+    atender_operaciones_memoria(cliente_fd, "CPU");
     close(cliente_fd);
     return NULL;
 }
@@ -213,9 +438,8 @@ int main(int argc, char *argv[])
     cargar_config(argv[1]);
     inicializar_logger();
     reservar_memoria(argv[2]);
-    if (conectar_a_kernel_memory() != 0) {
-        report_error("[STICK] Error conectando con Kernel Memory");
-    }
+    conectar_a_kernel_memory();
+    iniciar_atencion_kernel_memory();
     iniciar_servidor_cpu();
     liberar_recursos();
     return EXIT_SUCCESS;
