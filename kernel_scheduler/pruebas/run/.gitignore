@@ -1,0 +1,4 @@
+*.log
+*.out
+swap.bin
+kernel_memory.config

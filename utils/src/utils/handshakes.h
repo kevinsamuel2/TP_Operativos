@@ -33,8 +33,12 @@
 #define OP_SUSPEND_PROCESS 28
 #define OP_DESUSPEND_PROCESS 29
 
-#define OP_GET_CONTEXT 30
-#define OP_UPDATE_CONTEXT 31
+// Kernel Scheduler <-> IO (mismo socket dedicado, valores pueden coincidir con memoria)
+#define OP_IO_SLEEP 10
+#define OP_IO_STDOUT 11
+#define OP_IO_STDIN 12
+#define OP_IO_ACK 20
+#define OP_IO_STDIN_RESULT 21
 
 // Resultados de memoria
 #define MEM_RESULT_ERROR 0
@@ -45,4 +49,5 @@
 // Resultados de SWAP
 #define SWAP_RESULT_OK 0
 #define SWAP_RESULT_ERROR -1
+
 #endif
