@@ -1975,19 +1975,28 @@ void* atender_cliente(void *arg)
             if (recv(socket_cliente, &direccion_fisica, sizeof(int), MSG_WAITALL) <= 0) break;
             if (recv(socket_cliente, &tamanio, sizeof(int), MSG_WAITALL) <= 0) break;
 
+            if (direccion_fisica < 0 || tamanio <= 0) {
+                int respuesta = 0;
+                send(socket_cliente, &respuesta, sizeof(int), 0);
+                break;
+            }
+
             void *buffer = malloc(tamanio);
             if (buffer == NULL) {
-                int respuesta = MEM_RESULT_ERROR;
+                int respuesta = 0;
                 send(socket_cliente, &respuesta, sizeof(int), 0);
                 break;
             }
 
             int resultado = leer_memoria(pid, (uint32_t)direccion_fisica, (uint32_t)tamanio, buffer);
-            
-            send(socket_cliente, &resultado, sizeof(int), 0);
-            
+
             if (resultado == MEM_RESULT_OK) {
+                int respuesta = 1;
+                send(socket_cliente, &respuesta, sizeof(int), 0);
                 send(socket_cliente, buffer, tamanio, 0);
+            } else {
+                int respuesta = 0;
+                send(socket_cliente, &respuesta, sizeof(int), 0);
             }
 
             free(buffer);
@@ -2002,9 +2011,15 @@ void* atender_cliente(void *arg)
             if (recv(socket_cliente, &direccion_fisica, sizeof(int), MSG_WAITALL) <= 0) break;
             if (recv(socket_cliente, &tamanio, sizeof(int), MSG_WAITALL) <= 0) break;
 
+            if (direccion_fisica < 0 || tamanio <= 0) {
+                int respuesta = 0;
+                send(socket_cliente, &respuesta, sizeof(int), 0);
+                break;
+            }
+
             char *buffer = malloc(tamanio);
             if (buffer == NULL) {
-                int respuesta = MEM_RESULT_ERROR;
+                int respuesta = 0;
                 send(socket_cliente, &respuesta, sizeof(int), 0);
                 break;
             }
@@ -2015,8 +2030,9 @@ void* atender_cliente(void *arg)
             }
 
             int resultado = escribir_memoria(pid, (uint32_t)direccion_fisica, (uint32_t)tamanio, buffer);
-            
-            send(socket_cliente, &resultado, sizeof(int), 0);
+
+            int respuesta = resultado == MEM_RESULT_OK ? 1 : 0;
+            send(socket_cliente, &respuesta, sizeof(int), 0);
 
             free(buffer);
             break;
