@@ -80,6 +80,7 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(
 
         if (quantum > 0 && instrucciones_ejecutadas >= quantum)
         {
+            log_info(logger, "## Interrupción recibida");
             return CICLO_QUANTUM_EXCEEDED;
         }
     }
