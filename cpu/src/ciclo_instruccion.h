@@ -10,7 +10,8 @@ typedef enum
     CICLO_FIN_PROCESO,
     CICLO_SYSCALL,
     CICLO_ERROR,
-    CICLO_QUANTUM_EXCEEDED
+    CICLO_QUANTUM_EXCEEDED,
+    CICLO_SEG_FAULT
 } t_resultado_ciclo;
 
 t_resultado_ciclo ejecutar_ciclo_instruccion(
