@@ -33,6 +33,9 @@
 #define OP_SUSPEND_PROCESS 28
 #define OP_DESUSPEND_PROCESS 29
 
+#define OP_GET_CONTEXT 30
+#define OP_UPDATE_CONTEXT 31
+
 // Resultados de memoria
 #define MEM_RESULT_ERROR 0
 #define MEM_RESULT_OK 1

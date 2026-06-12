@@ -55,13 +55,28 @@ int escribir_memoria(int pid, uint32_t dir_fisica, uint32_t tamanio, void *buffe
 
 
 
+typedef struct {
+     uint32_t pc;
+     uint8_t ax;
+     uint8_t bx;
+     uint8_t cx;
+     uint8_t dx;
+     uint32_t eax;
+     uint32_t ebx;
+     uint32_t ecx;
+     uint32_t edx;
+     uint32_t si;
+     uint32_t di;
+} t_registros_proceso;
+
 // es una estructura que almacena las instrucciones de un proceso
 typedef struct {
-	int pid;
-	t_list *instrucciones; // Lista con las instrucciones
-	t_list *tabla_segmentos; // Lista con los segmentos
-	t_list *segmentos_suspendidos;
-	bool suspendido;
+     int pid;
+     t_list *instrucciones;
+     t_list *tabla_segmentos;
+     t_list *segmentos_suspendidos;
+     bool suspendido;
+     t_registros_proceso registros;
 } t_proceso;
 
 static t_list *procesos_lista;
@@ -639,7 +654,7 @@ void crear_proceso(int pid, const char *path_instrucciones) {
 	nuevo_proceso->tabla_segmentos = list_create();
 	nuevo_proceso->segmentos_suspendidos = list_create();
 	nuevo_proceso->suspendido = false;
-	
+	memset(&nuevo_proceso->registros, 0, sizeof(t_registros_proceso));
 	// construye la ruta completa del archivo
 	char *scripts_basepath = config_get_string_value(config, "SCRIPTS_BASEPATH");
 	char ruta_completa[512];
@@ -664,6 +679,98 @@ char* obtener_instruccion(int pid, int pc) {
 	char *instruccion = (char*)list_get(proceso->instrucciones, pc);
 	log_info(logger, "## PID: %d - Obtener instrucción: %d - Instrucción: %s", pid, pc, instruccion);
 	return instruccion;
+}
+
+static int enviar_contexto_cpu(int socket_cliente, int pid)
+{
+    int resultado = MEM_RESULT_ERROR;
+
+    pthread_mutex_lock(&mutex_memoria);
+
+    t_proceso *proceso = buscar_proceso_por_pid(pid);
+
+    if (proceso == NULL || config == NULL || !config_has_property(config, "SEGMENT_MAX_SIZE")) {
+        pthread_mutex_unlock(&mutex_memoria);
+        send(socket_cliente, &resultado, sizeof(int), 0);
+        return MEM_RESULT_ERROR;
+    }
+
+    int segment_max_size_config = config_get_int_value(config, "SEGMENT_MAX_SIZE");
+
+    if (segment_max_size_config <= 0) {
+        pthread_mutex_unlock(&mutex_memoria);
+        send(socket_cliente, &resultado, sizeof(int), 0);
+        return MEM_RESULT_ERROR;
+    }
+
+    resultado = MEM_RESULT_OK;
+
+    uint32_t segment_max_size = (uint32_t)segment_max_size_config;
+    uint32_t cantidad_segmentos = (uint32_t)list_size(proceso->tabla_segmentos);
+
+    send(socket_cliente, &resultado, sizeof(int), 0);
+
+    send(socket_cliente, &proceso->registros.pc, sizeof(uint32_t), 0);
+    send(socket_cliente, &proceso->registros.ax, sizeof(uint8_t), 0);
+    send(socket_cliente, &proceso->registros.bx, sizeof(uint8_t), 0);
+    send(socket_cliente, &proceso->registros.cx, sizeof(uint8_t), 0);
+    send(socket_cliente, &proceso->registros.dx, sizeof(uint8_t), 0);
+    send(socket_cliente, &proceso->registros.eax, sizeof(uint32_t), 0);
+    send(socket_cliente, &proceso->registros.ebx, sizeof(uint32_t), 0);
+    send(socket_cliente, &proceso->registros.ecx, sizeof(uint32_t), 0);
+    send(socket_cliente, &proceso->registros.edx, sizeof(uint32_t), 0);
+    send(socket_cliente, &proceso->registros.si, sizeof(uint32_t), 0);
+    send(socket_cliente, &proceso->registros.di, sizeof(uint32_t), 0);
+
+    send(socket_cliente, &segment_max_size, sizeof(uint32_t), 0);
+    send(socket_cliente, &cantidad_segmentos, sizeof(uint32_t), 0);
+
+    for (int i = 0; i < list_size(proceso->tabla_segmentos); i++) {
+        t_segmento *segmento = list_get(proceso->tabla_segmentos, i);
+        uint32_t id_segmento = (uint32_t)segmento->id_segmento;
+
+        send(socket_cliente, &id_segmento, sizeof(uint32_t), 0);
+        send(socket_cliente, &segmento->base, sizeof(uint32_t), 0);
+        send(socket_cliente, &segmento->limite, sizeof(uint32_t), 0);
+    }
+
+    pthread_mutex_unlock(&mutex_memoria);
+
+    return MEM_RESULT_OK;
+}
+
+static int actualizar_contexto_cpu(int socket_cliente, int pid)
+{
+    t_registros_proceso registros;
+
+    if (recv(socket_cliente, &registros.pc, sizeof(uint32_t), MSG_WAITALL) <= 0) return MEM_RESULT_ERROR;
+    if (recv(socket_cliente, &registros.ax, sizeof(uint8_t), MSG_WAITALL) <= 0) return MEM_RESULT_ERROR;
+    if (recv(socket_cliente, &registros.bx, sizeof(uint8_t), MSG_WAITALL) <= 0) return MEM_RESULT_ERROR;
+    if (recv(socket_cliente, &registros.cx, sizeof(uint8_t), MSG_WAITALL) <= 0) return MEM_RESULT_ERROR;
+    if (recv(socket_cliente, &registros.dx, sizeof(uint8_t), MSG_WAITALL) <= 0) return MEM_RESULT_ERROR;
+    if (recv(socket_cliente, &registros.eax, sizeof(uint32_t), MSG_WAITALL) <= 0) return MEM_RESULT_ERROR;
+    if (recv(socket_cliente, &registros.ebx, sizeof(uint32_t), MSG_WAITALL) <= 0) return MEM_RESULT_ERROR;
+    if (recv(socket_cliente, &registros.ecx, sizeof(uint32_t), MSG_WAITALL) <= 0) return MEM_RESULT_ERROR;
+    if (recv(socket_cliente, &registros.edx, sizeof(uint32_t), MSG_WAITALL) <= 0) return MEM_RESULT_ERROR;
+    if (recv(socket_cliente, &registros.si, sizeof(uint32_t), MSG_WAITALL) <= 0) return MEM_RESULT_ERROR;
+    if (recv(socket_cliente, &registros.di, sizeof(uint32_t), MSG_WAITALL) <= 0) return MEM_RESULT_ERROR;
+
+    int resultado = MEM_RESULT_ERROR;
+
+    pthread_mutex_lock(&mutex_memoria);
+
+    t_proceso *proceso = buscar_proceso_por_pid(pid);
+
+    if (proceso != NULL) {
+        proceso->registros = registros;
+        resultado = MEM_RESULT_OK;
+    }
+
+    pthread_mutex_unlock(&mutex_memoria);
+
+    send(socket_cliente, &resultado, sizeof(int), 0);
+
+    return resultado;
 }
 
 void registrar_scheduler(int socket_cliente)
@@ -1883,6 +1990,26 @@ void* atender_cliente(void *arg)
 			}
 			break;
 		}
+
+		case OP_GET_CONTEXT: {
+        int pid;
+
+        if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
+
+        enviar_contexto_cpu(socket_cliente, pid);
+
+        break;
+		}
+		case OP_UPDATE_CONTEXT: {
+        int pid;
+
+        if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
+
+        actualizar_contexto_cpu(socket_cliente, pid);
+
+        break;
+		}
+
 		case OP_GET_FREE_SPACE: {
 			uint32_t espacio = obtener_espacio_libre_real();
 			send(socket_cliente, &espacio, sizeof(uint32_t), 0);
