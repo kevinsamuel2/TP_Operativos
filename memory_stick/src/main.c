@@ -117,38 +117,7 @@ void reservar_memoria(const char *tamanio_str)
     tamanio_memoria = (uint32_t)tamanio;
 }
 
-int conectar_a_kernel_memory(void)
-{
-    socket_kernel_memory = crear_conexion(ip_kernel_memory, puerto_kernel_memory);
-    if (socket_kernel_memory < 0) {
-        return -1;
-    }
 
-    int operacion = OP_HANDSHAKE_STICK;
-    ssize_t enviados = send(socket_kernel_memory, &operacion, sizeof(operacion), 0);
-    if (enviados != sizeof(operacion)) {
-        close(socket_kernel_memory);
-        socket_kernel_memory = -1;
-        return -1;
-    }
-
-    for (struct addrinfo *rp = result; rp != NULL; rp = rp->ai_next) {
-        socket_cliente = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (socket_cliente == -1) {
-            continue;
-        }
-
-        if (connect(socket_cliente, rp->ai_addr, rp->ai_addrlen) == 0) {
-            break;
-        }
-
-        close(socket_cliente);
-        socket_cliente = -1;
-    }
-
-    freeaddrinfo(result);
-    return socket_cliente;
-}
 
 void conectar_a_kernel_memory(void)
 {
@@ -159,13 +128,11 @@ void conectar_a_kernel_memory(void)
 
     enviar_handshake_kernel_memory();
     log_info(logger, "## Conectado a Kernel Memory");
-    return 0;
 }
 
 void enviar_handshake_kernel_memory(void)
 {
-    uint32_t handshake = OP_HANDSHAKE_MEMORY_STICK;
-
+    uint32_t handshake = OP_HANDSHAKE_STICK;
     if (enviar_todo(socket_kernel_memory, &handshake, sizeof(handshake)) != 0 ||
         enviar_todo(socket_kernel_memory, &tamanio_memoria, sizeof(tamanio_memoria)) != 0) {
         report_error("[STICK] Error enviando handshake a Kernel Memory");

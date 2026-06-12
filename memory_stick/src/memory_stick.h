@@ -10,7 +10,7 @@
 #define OP_LECTURA 2
 #define RESPUESTA_OK 0
 #define RESPUESTA_ERROR 1
-#define OP_HANDSHAKE_MEMORY_STICK 4
+//#define OP_HANDSHAKE_MEMORY_STICK 4
 
 extern t_config *config;
 extern t_log *logger;
