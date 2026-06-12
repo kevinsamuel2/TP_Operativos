@@ -47,7 +47,7 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(
         }
 
         bool pc_modificado = false;
-        t_resultado_instruccion resultado = ejecutar_instruccion(registros, instruccion, &pc_modificado);
+        t_resultado_instruccion resultado = ejecutar_instruccion(pid, registros, instruccion, &pc_modificado);
 
         free(texto_instruccion);
 
@@ -66,6 +66,11 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(
         if (resultado == RES_SYSCALL)
         {
             return CICLO_SYSCALL;
+        }
+
+        if (resultado == RES_SEG_FAULT)
+        {
+            return CICLO_SEG_FAULT;
         }
 
         if (resultado == RES_ERROR)
