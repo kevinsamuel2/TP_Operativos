@@ -111,6 +111,11 @@ int preparar_desuspension_proceso(int pid);
 int copiar_segmento_a_swap(int pid, t_segmento_suspendido *segmento_suspendido);
 int copiar_segmento_desde_swap(int pid, t_segmento_suspendido *segmento_suspendido, uint32_t base_destino);
 
+t_list* mapear_direccion_a_sticks(uint32_t dir_fisica, uint32_t tamanio);
+int leer_desde_sticks(t_list *rangos, void *buffer_destino, uint32_t tamanio_total);
+int escribir_en_sticks(t_list *rangos, void *buffer_origen, uint32_t tamanio_total);
+void liberar_rangos_sticks(t_list *rangos);
+
 
 t_list* cargar_instrucciones_desde_archivo(const char *ruta_archivo) {
 	t_list *instrucciones = list_create();
@@ -488,6 +493,73 @@ int eliminar_segmento_memoria(int pid, int id_segmento)
 	pthread_mutex_unlock(&mutex_memoria);
 	return MEM_RESULT_ERROR;
 }
+
+/*
+  No toma mutex_memoria porque compactar_memoria() ya lo tiene bloqueado
+  antes de llamar a esta función. Si lo tomáramos nuevamente, podríamos
+  generar un deadlock.
+ */
+
+static int mover_datos_segmento_sin_lock(uint32_t base_origen, uint32_t base_destino, uint32_t tamanio)
+{
+    if (tamanio == 0 || base_origen == base_destino) {
+        return MEM_RESULT_OK;
+    }
+
+    void *buffer = malloc(tamanio);
+    if (buffer == NULL) {
+        log_error(logger, "No se pudo reservar buffer para compactación");
+        return MEM_RESULT_ERROR;
+    }
+
+    t_list *rangos_origen = mapear_direccion_a_sticks(base_origen, tamanio);
+    if (rangos_origen == NULL) {
+        free(buffer);
+        log_error(logger,
+                  "Error mapeando origen de compactación. Base origen: %u - Tamaño: %u",
+                  base_origen,
+                  tamanio);
+        return MEM_RESULT_ERROR;
+    }
+
+    int resultado = leer_desde_sticks(rangos_origen, buffer, tamanio);
+    liberar_rangos_sticks(rangos_origen);
+
+    if (resultado != MEM_RESULT_OK) {
+        free(buffer);
+        log_error(logger,
+                  "Error leyendo datos para compactación. Base origen: %u - Tamaño: %u",
+                  base_origen,
+                  tamanio);
+        return MEM_RESULT_ERROR;
+    }
+
+    t_list *rangos_destino = mapear_direccion_a_sticks(base_destino, tamanio);
+    if (rangos_destino == NULL) {
+        free(buffer);
+        log_error(logger,
+                  "Error mapeando destino de compactación. Base destino: %u - Tamaño: %u",
+                  base_destino,
+                  tamanio);
+        return MEM_RESULT_ERROR;
+    }
+
+    resultado = escribir_en_sticks(rangos_destino, buffer, tamanio);
+    liberar_rangos_sticks(rangos_destino);
+
+    free(buffer);
+
+    if (resultado != MEM_RESULT_OK) {
+        log_error(logger,
+                  "Error escribiendo datos compactados. Base destino: %u - Tamaño: %u",
+                  base_destino,
+                  tamanio);
+        return MEM_RESULT_ERROR;
+    }
+
+    return MEM_RESULT_OK;
+}
+
 int compactar_memoria(void)
 {
 	pthread_mutex_lock(&mutex_memoria);
@@ -515,8 +587,20 @@ int compactar_memoria(void)
 	for (int i = 0; i < list_size(segmentos_ocupados); i++) {
 		t_segmento *segmento = list_get(segmentos_ocupados, i);
 
-		segmento->base = base_actual;
-		base_actual += segmento->limite;
+		uint32_t base_vieja = segmento->base;
+		uint32_t base_nueva = base_actual;
+		uint32_t tamanio = segmento->limite;
+
+		int resultado_movimiento = mover_datos_segmento_sin_lock(base_vieja, base_nueva, tamanio);
+
+		if (resultado_movimiento != MEM_RESULT_OK) {
+			list_destroy(segmentos_ocupados);
+			pthread_mutex_unlock(&mutex_memoria);
+			return MEM_RESULT_ERROR;
+		}
+
+		segmento->base = base_nueva;
+		base_actual += tamanio;
 	}
 
 	limpiar_huecos_libres();
