@@ -348,7 +348,14 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
         t_instruccion_decodificada instruccion;
         memset(&instruccion, 0, sizeof(t_instruccion_decodificada));
 
-        t_resultado_ciclo resultado = ejecutar_ciclo_instruccion(pid, registros, &instruccion, quantum);
+        //t_resultado_ciclo resultado = ejecutar_ciclo_instruccion(pid, registros, &instruccion, quantum);
+        t_resultado_ciclo resultado = ejecutar_ciclo_instruccion(
+            pid,
+            registros,
+            &instruccion,
+            quantum,
+            socket_kernel_scheduler
+        );
 
         if (actualizar_contexto_en_memoria(pid, registros) != 0)
         {       

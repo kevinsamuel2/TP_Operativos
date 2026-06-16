@@ -36,6 +36,8 @@
 #define OP_GET_CONTEXT 30
 #define OP_UPDATE_CONTEXT 31
 
+#define OP_CPU_INTERRUPT 32
+
 // Kernel Scheduler <-> IO
 #define OP_IO_SLEEP 10
 #define OP_IO_STDOUT 11

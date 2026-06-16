@@ -1,10 +1,45 @@
 #include "ciclo_instruccion.h"
+#include <errno.h>
+#include <sys/socket.h>
+
+static int chequear_interrupcion_cpu(int socket_kernel_scheduler) {
+    int operacion = 0;
+
+    ssize_t bytes = recv(socket_kernel_scheduler, &operacion, sizeof(int), MSG_DONTWAIT);
+
+    if (bytes < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+
+        log_error(logger, "Error consultando interrupción desde Kernel Scheduler");
+        return -1;
+    }
+
+    if (bytes == 0) {
+        log_error(logger, "Kernel Scheduler desconectado al consultar interrupción");
+        return -1;
+    }
+
+    if (bytes != sizeof(int)) {
+        log_error(logger, "Interrupción incompleta recibida desde Kernel Scheduler");
+        return -1;
+    }
+
+    if (operacion == OP_CPU_INTERRUPT) {
+        return 1;
+    }
+
+    log_error(logger, "Operación inesperada recibida mientras CPU ejecutaba: %d", operacion);
+    return -1;
+}
 
 t_resultado_ciclo ejecutar_ciclo_instruccion(
     uint32_t pid,
     t_registros_cpu* registros,
     t_instruccion_decodificada* instruccion_salida,
-    uint32_t quantum
+    uint32_t quantum,
+    int socket_kernel_scheduler
 )
 {
     if (registros == NULL)
@@ -83,5 +118,18 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(
             log_info(logger, "## Interrupción recibida");
             return CICLO_QUANTUM_EXCEEDED;
         }
-    }
+
+        int interrupcion = chequear_interrupcion_cpu(socket_kernel_scheduler);
+
+        if (interrupcion < 0)
+        {
+            return CICLO_ERROR;
+        }
+
+        if (interrupcion == 1)
+        {
+            log_info(logger, "## Interrupción recibida");
+            return CICLO_QUANTUM_EXCEEDED;
+        }
+            }
 }
