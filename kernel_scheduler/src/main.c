@@ -28,6 +28,7 @@ typedef struct {
     int socket;
     bool libre;
     bool conectada;
+    bool interrupcion_pendiente;
     t_pcb* pcb_actual;
     pthread_mutex_t mutex;
     sem_t sem_trabajo;
@@ -113,6 +114,9 @@ static void* hilo_cpu_dispatch(void* arg);
 static t_cpu_conectada* registrar_cpu(int id_cpu, int socket_cpu);
 static t_cpu_conectada* obtener_cpu_libre(void);
 static void destruir_cpu(void* elemento);
+static bool solicitar_interrupcion_cpu(t_cpu_conectada* cpu);
+static t_cpu_conectada* buscar_cpu_a_interrumpir_por_prioridad(t_pcb* pcb_ready);
+static void evaluar_desalojo_por_prioridad(t_pcb* pcb_ready);
 
 static char* recibir_string_de_cpu(int socket_cpu);
 static int crear_proceso_en_memoria(uint32_t pid, const char* path_instrucciones);
@@ -147,7 +151,7 @@ static int suspender_proceso_en_memoria(uint32_t pid);
 static int desuspender_proceso_en_memoria(uint32_t pid);
 static t_pcb* buscar_pcb_por_pid(uint32_t pid);
 static void registrar_cambio_prioridad(t_pcb* pcb, uint32_t prioridad_anterior);
-static bool hay_proceso_mayor_prioridad_ready(t_pcb* pcb_en_exec);
+//static bool hay_proceso_mayor_prioridad_ready(t_pcb* pcb_en_exec);
 static void* hilo_aging_cmn(void* arg);
 static int solicitar_compactacion_memoria(void);
 
@@ -426,6 +430,7 @@ static void encolar_en_ready_por_algoritmo(t_pcb* pcb) {
         pthread_mutex_unlock(&mutex_colas_ready_cmn[pcb->prioridad]);
     }
 
+    evaluar_desalojo_por_prioridad(pcb);
     sem_post(&sem_procesos_ready);
 }
 
@@ -1126,6 +1131,7 @@ static void marcar_cpu_libre(t_cpu_conectada* cpu) {
     if (cpu->conectada) {
         cpu->pcb_actual = NULL;
         cpu->libre = true;
+        cpu->interrupcion_pendiente = false;
         pthread_mutex_unlock(&cpu->mutex);
 
         sem_post(&sem_cpus_libres);
@@ -1143,6 +1149,7 @@ static void marcar_cpu_desconectada(t_cpu_conectada* cpu) {
 
     cpu->conectada = false;
     cpu->libre = false;
+    cpu->interrupcion_pendiente = false;
     cpu->pcb_actual = NULL;
 
     if (cpu->socket >= 0) {
@@ -1164,6 +1171,7 @@ static t_cpu_conectada* registrar_cpu(int id_cpu, int socket_cpu) {
     cpu->socket = socket_cpu;
     cpu->libre = true;
     cpu->conectada = true;
+    cpu->interrupcion_pendiente = false;
     cpu->pcb_actual = NULL;
 
     pthread_mutex_init(&cpu->mutex, NULL);
@@ -1204,6 +1212,99 @@ static t_cpu_conectada* obtener_cpu_libre(void) {
     pthread_mutex_unlock(&mutex_lista_cpus);
 
     return cpu_encontrada;
+}
+static bool solicitar_interrupcion_cpu(t_cpu_conectada* cpu) {
+    if (cpu == NULL) {
+        return false;
+    }
+
+    pthread_mutex_lock(&cpu->mutex);
+
+    if (!cpu->conectada || cpu->socket < 0 || cpu->libre || cpu->pcb_actual == NULL) {
+        pthread_mutex_unlock(&cpu->mutex);
+        return false;
+    }
+
+    if (cpu->interrupcion_pendiente) {
+        pthread_mutex_unlock(&cpu->mutex);
+        return false;
+    }
+
+    int socket_cpu = cpu->socket;
+    uint32_t pid = cpu->pcb_actual->pid;
+    cpu->interrupcion_pendiente = true;
+
+    pthread_mutex_unlock(&cpu->mutex);
+
+    int operacion = OP_CPU_INTERRUPT;
+
+    if (send(socket_cpu, &operacion, sizeof(int), 0) <= 0) {
+        log_error(logger, "No se pudo enviar interrupción a CPU %d", cpu->id_cpu);
+        marcar_cpu_desconectada(cpu);
+        return false;
+    }
+
+    log_info(logger, "## (%u) - Se envía interrupción a CPU %d", pid, cpu->id_cpu);
+
+    return true;
+}
+static t_cpu_conectada* buscar_cpu_a_interrumpir_por_prioridad(t_pcb* pcb_ready) {
+    if (pcb_ready == NULL ||
+        config_kernel == NULL ||
+        !config_kernel->queue_preemption ||
+        config_kernel->planification_algorithm != PLAN_CMN) {
+        return NULL;
+    }
+
+    t_cpu_conectada* cpu_elegida = NULL;
+    uint32_t peor_prioridad_encontrada = pcb_ready->prioridad;
+    bool hay_cpu_libre = false;
+
+    pthread_mutex_lock(&mutex_lista_cpus);
+
+    for (int i = 0; i < list_size(lista_cpus); i++) {
+        t_cpu_conectada* cpu = list_get(lista_cpus, i);
+
+        pthread_mutex_lock(&cpu->mutex);
+
+        if (cpu->conectada && cpu->libre) {
+            hay_cpu_libre = true;
+        }
+
+        t_pcb* pcb_exec = cpu->pcb_actual;
+
+        if (cpu->conectada &&
+            !cpu->libre &&
+            !cpu->interrupcion_pendiente &&
+            pcb_exec != NULL &&
+            pcb_exec->prioridad > pcb_ready->prioridad) {
+
+            if (cpu_elegida == NULL || pcb_exec->prioridad > peor_prioridad_encontrada) {
+                cpu_elegida = cpu;
+                peor_prioridad_encontrada = pcb_exec->prioridad;
+            }
+        }
+
+        pthread_mutex_unlock(&cpu->mutex);
+    }
+
+    pthread_mutex_unlock(&mutex_lista_cpus);
+
+    if (hay_cpu_libre) {
+        return NULL;
+    }
+
+    return cpu_elegida;
+}
+
+static void evaluar_desalojo_por_prioridad(t_pcb* pcb_ready) {
+    t_cpu_conectada* cpu = buscar_cpu_a_interrumpir_por_prioridad(pcb_ready);
+
+    if (cpu == NULL) {
+        return;
+    }
+
+    solicitar_interrupcion_cpu(cpu);
 }
 static void destruir_cpu(void* elemento) {
     t_cpu_conectada* cpu = (t_cpu_conectada*)elemento;
@@ -1273,9 +1374,11 @@ static void* hilo_cpu_dispatch(void* arg) {
 
         if (quantum) {
             quitar_de_exec(pcb);
-            encolar_en_ready_por_algoritmo(pcb);
             log_info(logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->pid);
+
             marcar_cpu_libre(cpu);
+            encolar_en_ready_por_algoritmo(pcb);
+
             continue;
         }
 
@@ -2468,7 +2571,7 @@ static t_pcb* buscar_pcb_por_pid(uint32_t pid) {
     return NULL;
 }
 
-static bool hay_proceso_mayor_prioridad_ready(t_pcb* pcb_en_exec) {
+/*static bool hay_proceso_mayor_prioridad_ready(t_pcb* pcb_en_exec) {
     if (pcb_en_exec == NULL || config_kernel == NULL ||
         !config_kernel->queue_preemption ||
         config_kernel->planification_algorithm != PLAN_CMN) {
@@ -2485,7 +2588,7 @@ static bool hay_proceso_mayor_prioridad_ready(t_pcb* pcb_en_exec) {
     }
 
     return false;
-}
+}*/
 
 static void* hilo_aging_cmn(void* arg) {
     (void)arg;
