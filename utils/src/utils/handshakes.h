@@ -37,6 +37,7 @@
 #define OP_UPDATE_CONTEXT 31
 
 #define OP_CPU_INTERRUPT 32
+#define OP_CPU_INTERRUPTED 33
 
 // Kernel Scheduler <-> IO (mismo socket dedicado, valores pueden coincidir con memoria)
 #define OP_IO_SLEEP 10
