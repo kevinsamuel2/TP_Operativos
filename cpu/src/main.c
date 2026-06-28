@@ -374,6 +374,10 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
         {
             enviar_resultado_a_scheduler(OP_CPU_QUANTUM_EXCEEDED, pid, registros->pc);
         }
+        else if (resultado == CICLO_INTERRUPTED)
+        {
+            enviar_resultado_a_scheduler(OP_CPU_INTERRUPTED, pid, registros->pc);
+        }
         else if (resultado == CICLO_SEG_FAULT)
         {
             log_error(logger, "SEG_FAULT informado al Kernel Scheduler - PID: %u - PC: %u", pid, registros->pc);

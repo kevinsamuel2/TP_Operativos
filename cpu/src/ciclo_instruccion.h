@@ -11,6 +11,7 @@ typedef enum
     CICLO_SYSCALL,
     CICLO_ERROR,
     CICLO_QUANTUM_EXCEEDED,
+    CICLO_INTERRUPTED,
     CICLO_SEG_FAULT
 } t_resultado_ciclo;
 

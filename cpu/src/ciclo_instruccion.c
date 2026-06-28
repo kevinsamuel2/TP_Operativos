@@ -129,7 +129,9 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(
         if (interrupcion == 1)
         {
             log_info(logger, "## Interrupción recibida");
-            return CICLO_QUANTUM_EXCEEDED;
+            return CICLO_INTERRUPTED;
         }
-            }
+            
+            
+    }
 }
