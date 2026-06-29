@@ -3,6 +3,8 @@
 
 #include <commons/config.h>
 #include <commons/log.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -21,6 +23,12 @@ extern uint32_t memory_delay;
 extern char *ip_kernel_memory;
 extern char *puerto_kernel_memory;
 extern char *puerto_escucha;
+extern volatile sig_atomic_t debe_salir;
+extern int servidor_fd;
+extern pthread_mutex_t mutex_kernel_memory;
+extern pthread_cond_t cond_kernel_memory;
+extern volatile int kernel_memory_conectado;
+extern pthread_t thread_kernel_memory_global;
 
 void validar_argumentos(int argc, char *argv[]);
 void cargar_config(const char *config_path);
@@ -39,5 +47,7 @@ int atender_escritura(int socket);
 int atender_lectura(int socket);
 void liberar_recursos(void);
 void report_error(const char *mensaje);
+void manejador_senial(int sig);
+void configurar_manejadores_seniales(void);
 
 #endif /* MEMORY_STICK_H_ */

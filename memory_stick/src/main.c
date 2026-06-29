@@ -6,10 +6,12 @@
 #include <errno.h>
 #include <netdb.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -29,6 +31,12 @@ char *ip_kernel_memory = NULL;
 char *puerto_kernel_memory = NULL;
 char *puerto_escucha = NULL;
 pthread_mutex_t mutex_memoria = PTHREAD_MUTEX_INITIALIZER;
+volatile sig_atomic_t debe_salir = 0;
+int servidor_fd = -1;
+pthread_mutex_t mutex_kernel_memory = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t cond_kernel_memory = PTHREAD_COND_INITIALIZER;
+volatile int kernel_memory_conectado = 0;
+pthread_t thread_kernel_memory_global = 0;
 
 void report_error(const char *mensaje)
 {
@@ -39,6 +47,23 @@ void report_error(const char *mensaje)
     }
     liberar_recursos();
     exit(EXIT_FAILURE);
+}
+
+void manejador_senial(int sig)
+{
+    if (logger != NULL) {
+        log_info(logger, "[STICK] Señal %d recibida. Iniciando shutdown...", sig);
+    }
+    debe_salir = 1;
+}
+
+void configurar_manejadores_seniales(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = manejador_senial;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 }
 
 void validar_argumentos(int argc, char *argv[])
@@ -115,6 +140,8 @@ void reservar_memoria(const char *tamanio_str)
         report_error("[STICK] Error al reservar memoria");
     }
     tamanio_memoria = (uint32_t)tamanio;
+    log_info(logger, "[STICK] Memoria reservada: %u bytes (%.2f MB)", tamanio_memoria, 
+             (double)tamanio_memoria / (1024 * 1024));
 }
 
 
@@ -127,6 +154,12 @@ void conectar_a_kernel_memory(void)
     }
 
     enviar_handshake_kernel_memory();
+    
+    pthread_mutex_lock(&mutex_kernel_memory);
+    kernel_memory_conectado = 1;
+    pthread_cond_broadcast(&cond_kernel_memory);
+    pthread_mutex_unlock(&mutex_kernel_memory);
+    
     log_info(logger, "## Conectado a Kernel Memory");
 }
 
@@ -141,11 +174,9 @@ void enviar_handshake_kernel_memory(void)
 
 void iniciar_atencion_kernel_memory(void)
 {
-    pthread_t thread_kernel_memory;
-    if (pthread_create(&thread_kernel_memory, NULL, atender_kernel_memory, NULL) != 0) {
+    if (pthread_create(&thread_kernel_memory_global, NULL, atender_kernel_memory, NULL) != 0) {
         report_error("[STICK] Error creando hilo para Kernel Memory");
     }
-    pthread_detach(thread_kernel_memory);
 }
 
 int recibir_todo(int socket, void *buffer, size_t tamanio)
@@ -312,8 +343,15 @@ int atender_operaciones_memoria(int socket, const char *origen)
 void *atender_kernel_memory(void *arg)
 {
     atender_operaciones_memoria(socket_kernel_memory, "Kernel Memory");
+    
+    pthread_mutex_lock(&mutex_kernel_memory);
+    kernel_memory_conectado = 0;
+    pthread_cond_broadcast(&cond_kernel_memory);
+    pthread_mutex_unlock(&mutex_kernel_memory);
+    
     close(socket_kernel_memory);
     socket_kernel_memory = -1;
+    log_error(logger, "[STICK] Desconexión de Kernel Memory detectada");
     return NULL;
 }
 
@@ -328,28 +366,75 @@ void *atender_cpu(void *arg)
 
     int32_t cpu_id = 0;
     ssize_t recibido = recv(cliente_fd, &cpu_id, sizeof(cpu_id), MSG_WAITALL);
+    
+    if (recibido < 0) {
+        log_error(logger, "[STICK] Error en recv() durante handshake CPU: %s", strerror(errno));
+        close(cliente_fd);
+        return NULL;
+    }
+    
+    if (recibido == 0) {
+        log_error(logger, "[STICK] Cliente CPU cerró conexión antes de enviar handshake");
+        close(cliente_fd);
+        return NULL;
+    }
+    
     if (recibido != sizeof(cpu_id)) {
-        log_error(logger, "[STICK] Error recibiendo handshake de CPU");
+        log_error(logger, "[STICK] Handshake CPU incompleto: recibió %ld bytes, esperaba %zu", 
+                  recibido, sizeof(cpu_id));
+        close(cliente_fd);
+        return NULL;
+    }
+
+    if (cpu_id < 0) {
+        log_error(logger, "[STICK] CPU ID inválido (negativo): %d", cpu_id);
         close(cliente_fd);
         return NULL;
     }
 
     log_info(logger, "## CPU %d Conectada", cpu_id);
     atender_operaciones_memoria(cliente_fd, "CPU");
+    log_info(logger, "[STICK] CPU %d desconectada", cpu_id);
     close(cliente_fd);
     return NULL;
 }
 
 void iniciar_servidor_cpu(void)
 {
-    int servidor_fd = tcp_iniciar_servidor(puerto_escucha);
+    servidor_fd = tcp_iniciar_servidor(puerto_escucha);
     if (servidor_fd < 0) {
         report_error("[STICK] No se pudo iniciar el servidor de CPU");
     }
 
     log_info(logger, "[STICK] Memory Stick escuchando conexiones de CPU en el puerto %s", puerto_escucha);
 
-    while (1) {
+    while (!debe_salir) {
+        struct timeval timeout;
+        timeout.tv_sec = 1;
+        timeout.tv_usec = 0;
+
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(servidor_fd, &readfds);
+
+        int select_result = select(servidor_fd + 1, &readfds, NULL, NULL, &timeout);
+
+        if (select_result < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            log_error(logger, "[STICK] Error en select: %s", strerror(errno));
+            break;
+        }
+
+        if (select_result == 0) {
+            continue;
+        }
+
+        if (!FD_ISSET(servidor_fd, &readfds)) {
+            continue;
+        }
+
         int cliente_fd = tcp_esperar_cliente(servidor_fd);
         if (cliente_fd < 0) {
             log_error(logger, "[STICK] Error aceptando conexión de CPU: %s", strerror(errno));
@@ -373,10 +458,17 @@ void iniciar_servidor_cpu(void)
         }
         pthread_detach(thread);
     }
+
+    log_info(logger, "[STICK] Cerrando servidor de CPU...");
 }
 
 void liberar_recursos(void)
 {
+    if (servidor_fd >= 0) {
+        close(servidor_fd);
+        servidor_fd = -1;
+    }
+
     if (socket_kernel_memory >= 0) {
         close(socket_kernel_memory);
         socket_kernel_memory = -1;
@@ -404,10 +496,29 @@ int main(int argc, char *argv[])
     validar_argumentos(argc, argv);
     cargar_config(argv[1]);
     inicializar_logger();
+    
+    log_info(logger, "[STICK] ========== INICIALIZACIÓN MEMORY STICK ==========");
+    log_info(logger, "[STICK] Archivo config: %s", argv[1]);
+    log_info(logger, "[STICK] Parámetros de conexión - IP KM: %s, Puerto KM: %s, Puerto Escucha: %s",
+             ip_kernel_memory, puerto_kernel_memory, puerto_escucha);
+    log_info(logger, "[STICK] Parámetro MEMORY_DELAY: %u ms", memory_delay);
+    
+    configurar_manejadores_seniales();
+    log_info(logger, "[STICK] Manejadores de señales configurados");
+    
     reservar_memoria(argv[2]);
     conectar_a_kernel_memory();
     iniciar_atencion_kernel_memory();
+    log_info(logger, "[STICK] Thread de Kernel Memory iniciado");
+    
     iniciar_servidor_cpu();
+    
+    // Esperar a que el thread de Kernel Memory termine
+    if (thread_kernel_memory_global != 0) {
+        pthread_join(thread_kernel_memory_global, NULL);
+    }
+    
     liberar_recursos();
+    log_info(logger, "[STICK] ========== FINALIZACIÓN ORDENADA ==========");
     return EXIT_SUCCESS;
 }
