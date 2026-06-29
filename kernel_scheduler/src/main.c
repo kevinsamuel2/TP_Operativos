@@ -2347,6 +2347,7 @@ static void desbloquear_proceso_por_io(t_pcb* pcb) {
         pthread_mutex_unlock(&mutex_cola_susp_ready);
 
         log_info(logger, "## (%u) Pasa del estado SUSP. BLOCK al estado SUSP. READY", pcb->pid);
+        intentar_desuspender_procesos();
     }
 }
 
@@ -2953,6 +2954,7 @@ static void* hilo_suspension_timeout(void* arg) {
         list_add(cola_susp_block, pcb);
         pthread_mutex_unlock(&mutex_cola_susp_block);
 
+        sem_post(&sem_grado_multiprogramacion);
         log_info(logger, "## (%u) Pasa del estado BLOCK al estado SUSP. BLOCK", pcb->pid);
     } else {
         pthread_mutex_unlock(&mutex_cola_block);
@@ -3009,7 +3011,7 @@ static bool comparar_prioridad_tiempo(void* a, void* b) {
     t_pcb* pcb_b = (t_pcb*)b;
 
     if (pcb_a->prioridad != pcb_b->prioridad) {
-        return pcb_a->prioridad > pcb_b->prioridad;
+        return pcb_a->prioridad < pcb_b->prioridad;
     }
     return pcb_a->tiempo_suspendido > pcb_b->tiempo_suspendido;
 }
