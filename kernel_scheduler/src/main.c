@@ -9,9 +9,9 @@ static t_log* logger;
 static t_config_kernel* config_kernel;
 static int socket_kernel_memory = -1;
 static pthread_mutex_t mutex_socket_kernel_memory;
-static int socket_cpu_dispatch = -1;
-static pthread_mutex_t mutex_socket_cpu;
-static sem_t sem_cpu_conectada;
+//static int socket_cpu_dispatch = -1;
+//static pthread_mutex_t mutex_socket_cpu;
+//static sem_t sem_cpu_conectada;
 static int socket_io_sleep = -1;
 static int socket_io_stdout = -1;
 static int socket_io_stdin = -1;
@@ -21,6 +21,31 @@ static pthread_mutex_t mutex_io_stdout;
 static pthread_mutex_t mutex_io_stdin;
 static t_list* lista_mutex_kernel;
 static pthread_mutex_t mutex_lista_mutex_kernel;
+
+// estructura para manejo de varias cpus
+typedef struct {
+    int id_cpu;
+    int socket;
+    bool libre;
+    bool conectada;
+    bool interrupcion_pendiente;
+    bool interrupcion_por_compactacion;
+    t_pcb* pcb_actual;
+    pthread_mutex_t mutex;
+    sem_t sem_trabajo;
+} t_cpu_conectada;
+
+static t_list* lista_cpus;
+static pthread_mutex_t mutex_lista_cpus;
+static sem_t sem_cpus_libres;
+
+static bool compactacion_en_curso = false;
+static pthread_mutex_t mutex_compactacion;
+static pthread_cond_t cond_fin_compactacion;
+
+static int cpus_pendientes_desalojo_compactacion = 0;
+static pthread_mutex_t mutex_desalojos_compactacion;
+static pthread_cond_t cond_desalojos_compactacion;
 
 // Colas globales
 t_list* cola_block;
@@ -88,11 +113,25 @@ static t_pcb* obtener_siguiente_ready(void);
 static void despachar_a_exec(t_pcb* pcb);
 static void quitar_de_exec(t_pcb* pcb);
 static void manejar_fin_rafaga(t_pcb* pcb, bool bloqueo, bool finalizo);
-static int enviar_proceso_a_cpu(t_pcb* pcb);
-static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo, bool* quantum);
+//static int enviar_proceso_a_cpu(t_pcb* pcb);
+//static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo, bool* quantum);
+static int enviar_proceso_a_cpu(t_cpu_conectada* cpu, t_pcb* pcb);
+static int recibir_respuesta_cpu(t_cpu_conectada* cpu, t_pcb* pcb,bool* bloqueo, bool* finalizo, bool* quantum, bool* desalojado_por_compactacion);
+static void marcar_cpu_libre(t_cpu_conectada* cpu);
+static void marcar_cpu_desconectada(t_cpu_conectada* cpu);
+static void* hilo_cpu_dispatch(void* arg);
+static t_cpu_conectada* registrar_cpu(int id_cpu, int socket_cpu);
+static t_cpu_conectada* obtener_cpu_libre(void);
+static void destruir_cpu(void* elemento);
+static bool solicitar_interrupcion_cpu(t_cpu_conectada* cpu, bool por_compactacion);
+static t_cpu_conectada* buscar_cpu_a_interrumpir_por_prioridad(t_pcb* pcb_ready);
+static void evaluar_desalojo_por_prioridad(t_pcb* pcb_ready);
+
 static char* recibir_string_de_cpu(int socket_cpu);
 static int crear_proceso_en_memoria(uint32_t pid, const char* path_instrucciones);
-static void manejar_syscall(t_pcb* pcb, const char* nombre_syscall, const char* arg1, const char* arg2, bool* bloqueo, bool* finalizo);
+//static void manejar_syscall(t_pcb* pcb, const char* nombre_syscall, const char* arg1, const char* arg2, bool* bloqueo, bool* finalizo);
+static void manejar_syscall(t_cpu_conectada* cpu, t_pcb* pcb, const char* nombre_syscall, const char* arg1, const char* arg2, bool* bloqueo, bool* finalizo);
+
 static void* hilo_sleep(void* arg);
 static void iniciar_stdout(t_pcb* pcb, const char* arg1, const char* arg2);
 static void* hilo_stdout(void* arg);static void guardar_socket_io(const char* tipo_io, int socket_cliente);
@@ -123,9 +162,26 @@ static int suspender_proceso_en_memoria(uint32_t pid);
 static int desuspender_proceso_en_memoria(uint32_t pid);
 static t_pcb* buscar_pcb_por_pid(uint32_t pid);
 static void registrar_cambio_prioridad(t_pcb* pcb, uint32_t prioridad_anterior);
-static bool hay_proceso_mayor_prioridad_ready(t_pcb* pcb_en_exec);
+//static bool hay_proceso_mayor_prioridad_ready(t_pcb* pcb_en_exec);
 static void* hilo_aging_cmn(void* arg);
 static int solicitar_compactacion_memoria(void);
+
+static void activar_compactacion(void);
+static void finalizar_compactacion(void);
+static void esperar_si_hay_compactacion(void);
+
+static void reiniciar_contador_desalojos_compactacion(void);
+static void incrementar_desalojo_compactacion_pendiente(void);
+static void registrar_desalojo_compactacion_completado(void);
+static void esperar_desalojos_por_compactacion(void);
+
+static void solicitar_desalojo_cpus_por_compactacion(t_cpu_conectada* cpu_solicitante);
+static int manejar_compactacion_scheduler(t_cpu_conectada* cpu_solicitante);
+
+static void encolar_al_principio_ready(t_pcb* pcb);
+static void queue_push_front(t_queue* cola, void* elemento);
+
+
 
 /** Nombres de estado según el enunciado (logs obligatorios). */
 static const char* estado_para_log(estado_proceso e) {
@@ -301,6 +357,7 @@ static void inicializar_colas_y_mutex() {
     cola_new = queue_create();
     cola_ready_fifo = queue_create();
     cola_ready_rr = queue_create();
+    lista_cpus = list_create();
     colas_ready_cmn = NULL;
     mutex_colas_ready_cmn = NULL;
     if (config_kernel->planification_algorithm == PLAN_CMN) {
@@ -312,7 +369,8 @@ static void inicializar_colas_y_mutex() {
     pthread_mutex_init(&mutex_cola_ready_fifo, NULL);
     pthread_mutex_init(&mutex_cola_ready_rr, NULL);
     pthread_mutex_init(&mutex_cola_exec, NULL);
-    pthread_mutex_init(&mutex_socket_cpu, NULL);
+    //pthread_mutex_init(&mutex_socket_cpu, NULL);
+    pthread_mutex_init(&mutex_lista_cpus, NULL);
     pthread_mutex_init(&mutex_socket_kernel_memory, NULL);
     pthread_mutex_init(&mutex_sockets_io, NULL);
     pthread_mutex_init(&mutex_io_sleep, NULL);
@@ -322,10 +380,16 @@ static void inicializar_colas_y_mutex() {
     pthread_mutex_init(&mutex_cola_susp_block, NULL);
     pthread_mutex_init(&mutex_cola_susp_ready, NULL);
     pthread_mutex_init(&mutex_cola_ready, NULL);
+    pthread_mutex_init(&mutex_compactacion, NULL);
+    pthread_cond_init(&cond_fin_compactacion, NULL);
+
+    pthread_mutex_init(&mutex_desalojos_compactacion, NULL);
+    pthread_cond_init(&cond_desalojos_compactacion, NULL);
     sem_init(&sem_procesos_new, 0, 0);
     sem_init(&sem_procesos_ready, 0, 0);
     sem_init(&sem_grado_multiprogramacion, 0, config_kernel->grado_multiprogramacion);
-    sem_init(&sem_cpu_conectada, 0, 0);
+    //sem_init(&sem_cpu_conectada, 0, 0);
+    sem_init(&sem_cpus_libres, 0, 0);
 }
 static void iniciar_planificadores(void) {
     pthread_t hilo_largo_plazo;
@@ -394,6 +458,69 @@ static void encolar_en_ready_por_algoritmo(t_pcb* pcb) {
 
         pthread_mutex_lock(&mutex_colas_ready_cmn[pcb->prioridad]);
         queue_push(colas_ready_cmn[pcb->prioridad], pcb);
+        pthread_mutex_unlock(&mutex_colas_ready_cmn[pcb->prioridad]);
+    }
+
+    evaluar_desalojo_por_prioridad(pcb);
+    sem_post(&sem_procesos_ready);
+}
+static void queue_push_front(t_queue* cola, void* elemento) {
+    if (cola == NULL || elemento == NULL) {
+        return;
+    }
+
+    t_queue* aux = queue_create();
+
+    if (aux == NULL) {
+        return;
+    }
+
+    queue_push(aux, elemento);
+
+    while (!queue_is_empty(cola)) {
+        queue_push(aux, queue_pop(cola));
+    }
+
+    while (!queue_is_empty(aux)) {
+        queue_push(cola, queue_pop(aux));
+    }
+
+    queue_destroy(aux);
+}
+static void encolar_al_principio_ready(t_pcb* pcb) {
+    if (pcb == NULL) {
+        return;
+    }
+
+    pcb->estado = READY;
+    pcb->tiempo_llegada_ready = time(NULL);
+
+    if (config_kernel->planification_algorithm == PLAN_FIFO) {
+        pthread_mutex_lock(&mutex_cola_ready_fifo);
+        queue_push_front(cola_ready_fifo, pcb);
+        pthread_mutex_unlock(&mutex_cola_ready_fifo);
+
+    } else if (config_kernel->planification_algorithm == PLAN_RR) {
+        pcb->quantum_restante = config_kernel->rr_quantum;
+
+        pthread_mutex_lock(&mutex_cola_ready_rr);
+        queue_push_front(cola_ready_rr, pcb);
+        pthread_mutex_unlock(&mutex_cola_ready_rr);
+
+    } else {
+        if (!prioridad_en_rango(pcb->prioridad)) {
+            log_error(logger,
+                      "Proceso %u con prioridad %u fuera de rango en compactacion",
+                      pcb->pid, pcb->prioridad);
+            return;
+        }
+
+        if (config_kernel->algoritmos_por_cola[pcb->prioridad] == COLA_RR) {
+            pcb->quantum_restante = config_kernel->rr_quantum;
+        }
+
+        pthread_mutex_lock(&mutex_colas_ready_cmn[pcb->prioridad]);
+        queue_push_front(colas_ready_cmn[pcb->prioridad], pcb);
         pthread_mutex_unlock(&mutex_colas_ready_cmn[pcb->prioridad]);
     }
 
@@ -516,7 +643,7 @@ static void manejar_fin_rafaga(t_pcb* pcb, bool bloqueo, bool finalizo) {
     log_info(logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->pid);
 }
 
-static void* hilo_planificador_corto_plazo(void* arg) {
+/*static void* hilo_planificador_corto_plazo(void* arg) {
     (void)arg;
 
     while (1) {
@@ -573,12 +700,66 @@ static void* hilo_planificador_corto_plazo(void* arg) {
                 break;
             }
 
-            /* Syscall no bloqueante o fin de rafaga CPU: seguir en EXEC */
+           // Syscall no bloqueante o fin de rafaga CPU: seguir en EXEC 
         }
     }
 
     return NULL;
+}*/
+
+static void* hilo_planificador_corto_plazo(void* arg) {
+    (void)arg;
+
+    while (1) {
+        sem_wait(&sem_procesos_ready);
+        sem_wait(&sem_cpus_libres);
+
+        esperar_si_hay_compactacion();
+
+        t_pcb* pcb = obtener_siguiente_ready();
+
+        if (pcb == NULL) {
+            sem_post(&sem_cpus_libres);
+            continue;
+        }
+
+        t_cpu_conectada* cpu = obtener_cpu_libre();
+
+        if (cpu == NULL) {
+            encolar_en_ready_por_algoritmo(pcb); // devuelve el proceso a READY
+            sem_post(&sem_cpus_libres);          // devuelve la CPU libre al semáforo
+            continue;
+        }
+
+        esperar_si_hay_compactacion();
+        despachar_a_exec(pcb);
+
+        pthread_mutex_lock(&cpu->mutex);
+        cpu->pcb_actual = pcb;
+        pthread_mutex_unlock(&cpu->mutex);
+
+        if (enviar_proceso_a_cpu(cpu, pcb) != 0) {
+            log_error(logger, "No se pudo enviar el proceso %u a CPU %d", pcb->pid, cpu->id_cpu);
+
+            quitar_de_exec(pcb);
+
+            pthread_mutex_lock(&cpu->mutex);
+            cpu->pcb_actual = NULL;
+            pthread_mutex_unlock(&cpu->mutex);
+
+            encolar_en_ready_por_algoritmo(pcb);
+            marcar_cpu_desconectada(cpu);
+
+            continue;
+        }
+
+        sem_post(&cpu->sem_trabajo);
+    }
+
+    return NULL;
 }
+
+
 
 static void conectar_e_iniciar_servidor(char* proceso_inicial) {
     if (conectar_a_memoria() != 0) {
@@ -974,7 +1155,7 @@ static void* manejar_cliente(void* arg) {
             int id_cpu;
             bytes_recibidos = recv(socket_cliente, &id_cpu, sizeof(id_cpu), 0);
 
-            if (bytes_recibidos == sizeof(id_cpu)) {
+            /*(if (bytes_recibidos == sizeof(id_cpu)) {
                 log_info(logger, "## CPU %u Conectada", (uint32_t)id_cpu);
 
                 pthread_mutex_lock(&mutex_socket_cpu);
@@ -982,6 +1163,29 @@ static void* manejar_cliente(void* arg) {
                 pthread_mutex_unlock(&mutex_socket_cpu);
 
                 sem_post(&sem_cpu_conectada);
+
+                return NULL;
+            }*/
+            if (bytes_recibidos == sizeof(id_cpu)) {
+                t_cpu_conectada* cpu = registrar_cpu(id_cpu, socket_cliente);
+
+                if (cpu == NULL) {
+                    log_error(logger, "No se pudo registrar CPU %d", id_cpu);
+                    close(socket_cliente);
+                    return NULL;
+                }
+
+                log_info(logger, "## CPU %u Conectada", (uint32_t)id_cpu);
+
+                pthread_t hilo_cpu;
+
+                if (pthread_create(&hilo_cpu, NULL, hilo_cpu_dispatch, cpu) != 0) {
+                    log_error(logger, "No se pudo crear hilo para CPU %d", id_cpu);
+                    marcar_cpu_desconectada(cpu);
+                    return NULL;
+                }
+
+                pthread_detach(hilo_cpu);
 
                 return NULL;
             }
@@ -1013,8 +1217,428 @@ static void* manejar_cliente(void* arg) {
     close(socket_cliente);
     return NULL;
 }
+static void marcar_cpu_libre(t_cpu_conectada* cpu) {
+    if (cpu == NULL) {
+        return;
+    }
 
-static int enviar_proceso_a_cpu(t_pcb* pcb) {
+    pthread_mutex_lock(&cpu->mutex);
+
+    if (cpu->conectada) {
+        cpu->pcb_actual = NULL;
+        cpu->libre = true;
+        cpu->interrupcion_pendiente = false;
+        cpu->interrupcion_por_compactacion = false;
+        pthread_mutex_unlock(&cpu->mutex);
+
+        sem_post(&sem_cpus_libres);
+        return;
+    }
+
+    pthread_mutex_unlock(&cpu->mutex);
+}
+static void marcar_cpu_desconectada(t_cpu_conectada* cpu) {
+    if (cpu == NULL) {
+        return;
+    }
+
+    pthread_mutex_lock(&cpu->mutex);
+
+    cpu->conectada = false;
+    cpu->libre = false;
+    cpu->interrupcion_pendiente = false;
+    cpu->interrupcion_por_compactacion = false;
+    cpu->pcb_actual = NULL;
+
+    if (cpu->socket >= 0) {
+        close(cpu->socket);
+        cpu->socket = -1;
+    }
+
+    pthread_mutex_unlock(&cpu->mutex);
+}
+
+static t_cpu_conectada* registrar_cpu(int id_cpu, int socket_cpu) {
+    t_cpu_conectada* cpu = calloc(1, sizeof(t_cpu_conectada));
+
+    if (cpu == NULL) {
+        return NULL;
+    }
+
+    cpu->id_cpu = id_cpu;
+    cpu->socket = socket_cpu;
+    cpu->libre = true;
+    cpu->conectada = true;
+    cpu->interrupcion_pendiente = false;
+    cpu->interrupcion_por_compactacion = false;
+    cpu->pcb_actual = NULL;
+
+    pthread_mutex_init(&cpu->mutex, NULL);
+    sem_init(&cpu->sem_trabajo, 0, 0);
+
+    pthread_mutex_lock(&mutex_lista_cpus);
+    list_add(lista_cpus, cpu);
+    pthread_mutex_unlock(&mutex_lista_cpus);
+
+    /*
+     * Avisamos que hay una CPU libre disponible.
+     * Esto despierta al planificador corto cuando esté esperando CPU.
+     */
+    sem_post(&sem_cpus_libres);
+
+    return cpu;
+}
+static t_cpu_conectada* obtener_cpu_libre(void) {
+    t_cpu_conectada* cpu_encontrada = NULL;
+
+    pthread_mutex_lock(&mutex_lista_cpus);
+
+    for (int i = 0; i < list_size(lista_cpus); i++) {
+        t_cpu_conectada* cpu = list_get(lista_cpus, i);
+
+        pthread_mutex_lock(&cpu->mutex);
+
+        if (cpu->conectada && cpu->libre) {
+            cpu->libre = false;
+            cpu_encontrada = cpu;
+            pthread_mutex_unlock(&cpu->mutex);
+            break;
+        }
+
+        pthread_mutex_unlock(&cpu->mutex);
+    }
+
+    pthread_mutex_unlock(&mutex_lista_cpus);
+
+    return cpu_encontrada;
+}
+static bool solicitar_interrupcion_cpu(t_cpu_conectada* cpu, bool por_compactacion){
+    
+    if (cpu == NULL) {
+        return false;
+    }
+
+    pthread_mutex_lock(&cpu->mutex);
+
+    if (!cpu->conectada || cpu->socket < 0 || cpu->libre || cpu->pcb_actual == NULL) {
+        pthread_mutex_unlock(&cpu->mutex);
+        return false;
+    }
+
+    if (cpu->interrupcion_pendiente) {
+        pthread_mutex_unlock(&cpu->mutex);
+        return false;
+    }
+
+    int socket_cpu = cpu->socket;
+    uint32_t pid = cpu->pcb_actual->pid;
+    cpu->interrupcion_pendiente = true;
+    cpu->interrupcion_por_compactacion = por_compactacion;
+
+    pthread_mutex_unlock(&cpu->mutex);
+
+    int operacion = OP_CPU_INTERRUPT;
+
+    if (send(socket_cpu, &operacion, sizeof(int), 0) <= 0) {
+        log_error(logger, "No se pudo enviar interrupción a CPU %d", cpu->id_cpu);
+        marcar_cpu_desconectada(cpu);
+        return false;
+    }
+
+    log_info(logger, "## (%u) - Se envía interrupción a CPU %d", pid, cpu->id_cpu);
+
+    return true;
+}
+static t_cpu_conectada* buscar_cpu_a_interrumpir_por_prioridad(t_pcb* pcb_ready) {
+    if (pcb_ready == NULL ||
+        config_kernel == NULL ||
+        !config_kernel->queue_preemption ||
+        config_kernel->planification_algorithm != PLAN_CMN) {
+        return NULL;
+    }
+
+    t_cpu_conectada* cpu_elegida = NULL;
+    uint32_t peor_prioridad_encontrada = pcb_ready->prioridad;
+    bool hay_cpu_libre = false;
+
+    pthread_mutex_lock(&mutex_lista_cpus);
+
+    for (int i = 0; i < list_size(lista_cpus); i++) {
+        t_cpu_conectada* cpu = list_get(lista_cpus, i);
+
+        pthread_mutex_lock(&cpu->mutex);
+
+        if (cpu->conectada && cpu->libre) {
+            hay_cpu_libre = true;
+        }
+
+        t_pcb* pcb_exec = cpu->pcb_actual;
+
+        if (cpu->conectada &&
+            !cpu->libre &&
+            !cpu->interrupcion_pendiente &&
+            pcb_exec != NULL &&
+            pcb_exec->prioridad > pcb_ready->prioridad) {
+
+            if (cpu_elegida == NULL || pcb_exec->prioridad > peor_prioridad_encontrada) {
+                cpu_elegida = cpu;
+                peor_prioridad_encontrada = pcb_exec->prioridad;
+            }
+        }
+
+        pthread_mutex_unlock(&cpu->mutex);
+    }
+
+    pthread_mutex_unlock(&mutex_lista_cpus);
+
+    if (hay_cpu_libre) {
+        return NULL;
+    }
+
+    return cpu_elegida;
+}
+
+static void evaluar_desalojo_por_prioridad(t_pcb* pcb_ready) {
+    t_cpu_conectada* cpu = buscar_cpu_a_interrumpir_por_prioridad(pcb_ready);
+
+    if (cpu == NULL) {
+        return;
+    }
+
+    solicitar_interrupcion_cpu(cpu, false);
+}
+
+static void activar_compactacion(void) {
+    pthread_mutex_lock(&mutex_compactacion);
+    compactacion_en_curso = true;
+    pthread_mutex_unlock(&mutex_compactacion);
+}
+
+static void finalizar_compactacion(void) {
+    pthread_mutex_lock(&mutex_compactacion);
+    compactacion_en_curso = false;
+    pthread_cond_broadcast(&cond_fin_compactacion);
+    pthread_mutex_unlock(&mutex_compactacion);
+}
+
+static void esperar_si_hay_compactacion(void) {
+    pthread_mutex_lock(&mutex_compactacion);
+
+    while (compactacion_en_curso) {
+        pthread_cond_wait(&cond_fin_compactacion, &mutex_compactacion);
+    }
+
+    pthread_mutex_unlock(&mutex_compactacion);
+}
+
+static void reiniciar_contador_desalojos_compactacion(void) {
+    pthread_mutex_lock(&mutex_desalojos_compactacion);
+    cpus_pendientes_desalojo_compactacion = 0;
+    pthread_mutex_unlock(&mutex_desalojos_compactacion);
+}
+
+static void incrementar_desalojo_compactacion_pendiente(void) {
+    pthread_mutex_lock(&mutex_desalojos_compactacion);
+    cpus_pendientes_desalojo_compactacion++;
+    pthread_mutex_unlock(&mutex_desalojos_compactacion);
+}
+
+static void registrar_desalojo_compactacion_completado(void) {
+    pthread_mutex_lock(&mutex_desalojos_compactacion);
+
+    if (cpus_pendientes_desalojo_compactacion > 0) {
+        cpus_pendientes_desalojo_compactacion--;
+    }
+
+    if (cpus_pendientes_desalojo_compactacion == 0) {
+        pthread_cond_signal(&cond_desalojos_compactacion);
+    }
+
+    pthread_mutex_unlock(&mutex_desalojos_compactacion);
+}
+
+static void esperar_desalojos_por_compactacion(void) {
+    pthread_mutex_lock(&mutex_desalojos_compactacion);
+
+    while (cpus_pendientes_desalojo_compactacion > 0) {
+        pthread_cond_wait(&cond_desalojos_compactacion, &mutex_desalojos_compactacion);
+    }
+
+    pthread_mutex_unlock(&mutex_desalojos_compactacion);
+}
+
+static void solicitar_desalojo_cpus_por_compactacion(t_cpu_conectada* cpu_solicitante) {
+    pthread_mutex_lock(&mutex_lista_cpus);
+
+    for (int i = 0; i < list_size(lista_cpus); i++) {
+        t_cpu_conectada* cpu = list_get(lista_cpus, i);
+
+        /*
+         * La CPU que disparó MEM_ALLOC ya está esperando respuesta del Scheduler.
+         * No la interrumpimos porque si no nos podemos trabar esperando una respuesta
+         * que esa CPU no va a mandar en ese momento.
+         */
+        if (cpu == cpu_solicitante) {
+            continue;
+        }
+
+        pthread_mutex_lock(&cpu->mutex);
+
+        bool debe_desalojar =
+            cpu->conectada &&
+            !cpu->libre &&
+            !cpu->interrupcion_pendiente &&
+            cpu->pcb_actual != NULL;
+
+        pthread_mutex_unlock(&cpu->mutex);
+
+        if (debe_desalojar) {
+            incrementar_desalojo_compactacion_pendiente();
+
+            if (!solicitar_interrupcion_cpu(cpu, true)) {
+                registrar_desalojo_compactacion_completado();
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&mutex_lista_cpus);
+}
+
+static int manejar_compactacion_scheduler(t_cpu_conectada* cpu_solicitante) {
+    activar_compactacion();
+
+    log_info(logger, "## Inicio de compactación");
+
+    reiniciar_contador_desalojos_compactacion();
+
+    solicitar_desalojo_cpus_por_compactacion(cpu_solicitante);
+
+    esperar_desalojos_por_compactacion();
+
+    int resultado = solicitar_compactacion_memoria();
+
+    if (resultado == MEM_RESULT_OK) {
+        log_info(logger, "## Fin de compactación");
+    } else {
+        log_error(logger, "## Error durante compactación");
+    }
+
+    finalizar_compactacion();
+
+    return resultado;
+}
+static void destruir_cpu(void* elemento) {
+    t_cpu_conectada* cpu = (t_cpu_conectada*)elemento;
+
+    if (cpu == NULL) {
+        return;
+    }
+
+    if (cpu->socket >= 0) {
+        close(cpu->socket);
+        cpu->socket = -1;
+    }
+
+    pthread_mutex_destroy(&cpu->mutex);
+    sem_destroy(&cpu->sem_trabajo);
+
+    free(cpu);
+}
+static void* hilo_cpu_dispatch(void* arg) {
+    t_cpu_conectada* cpu = (t_cpu_conectada*)arg;
+
+    while (1) {
+        sem_wait(&cpu->sem_trabajo);
+
+        pthread_mutex_lock(&cpu->mutex);
+        bool conectada = cpu->conectada;
+        t_pcb* pcb = cpu->pcb_actual;
+        pthread_mutex_unlock(&cpu->mutex);
+
+        if (!conectada) {
+            return NULL;
+        }
+
+        if (pcb == NULL) {
+            continue;
+        }
+
+        bool bloqueo = false;
+        bool finalizo = false;
+        bool quantum = false;
+        bool desalojado_por_compactacion = false;
+
+        if (recibir_respuesta_cpu(cpu, pcb, &bloqueo, &finalizo, &quantum, &desalojado_por_compactacion) != 0) {
+            log_error(logger, "CPU %d se desconectó o falló ejecutando PID %u",
+                      cpu->id_cpu, pcb->pid);
+
+            quitar_de_exec(pcb);
+            encolar_en_ready_por_algoritmo(pcb);
+            log_info(logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->pid);
+
+            marcar_cpu_desconectada(cpu);
+            return NULL;
+        }
+
+        if (desalojado_por_compactacion) {
+            quitar_de_exec(pcb);
+
+            log_info(logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->pid);
+
+            encolar_al_principio_ready(pcb);
+            marcar_cpu_libre(cpu);
+            registrar_desalojo_compactacion_completado();
+
+            continue;
+        }
+        if (finalizo) {
+            manejar_fin_rafaga(pcb, false, true);
+            marcar_cpu_libre(cpu);
+            continue;
+        }
+
+        if (bloqueo) {
+            quitar_de_exec(pcb);
+            log_info(logger, "## (%u) Pasa del estado EXEC al estado BLOCK", pcb->pid);
+
+            marcar_cpu_libre(cpu);
+            continue;
+        }
+
+        if (quantum) {
+            quitar_de_exec(pcb);
+            log_info(logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->pid);
+
+            marcar_cpu_libre(cpu);
+            encolar_en_ready_por_algoritmo(pcb);
+
+            continue;
+        }
+
+        /*
+         * Syscall no bloqueante.
+         * Por ejemplo: MEM_ALLOC OK, MEM_FREE OK, MUTEX_CREATE.
+         * El proceso sigue estando en EXEC, entonces lo volvemos a mandar
+         * a la misma CPU para que continúe.
+         */
+        if (enviar_proceso_a_cpu(cpu, pcb) != 0) {
+            log_error(logger, "No se pudo reenviar PID %u a CPU %d",
+                      pcb->pid, cpu->id_cpu);
+
+            quitar_de_exec(pcb);
+            encolar_en_ready_por_algoritmo(pcb);
+            log_info(logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->pid);
+
+            marcar_cpu_desconectada(cpu);
+            return NULL;
+        }
+
+        sem_post(&cpu->sem_trabajo);
+    }
+
+    return NULL;
+}
+/*static int enviar_proceso_a_cpu(t_pcb* pcb) {
     if (pcb == NULL) {
         return -1;
     }
@@ -1032,6 +1656,51 @@ static int enviar_proceso_a_cpu(t_pcb* pcb) {
     pthread_mutex_unlock(&mutex_socket_cpu);
 
     if (socket_cpu < 0) {
+        return -1;
+    }
+
+    int operacion = OP_DISPATCH_PROCESS;
+
+    if (send(socket_cpu, &operacion, sizeof(int), 0) <= 0) {
+        return -1;
+    }
+
+    if (send(socket_cpu, &pcb->pid, sizeof(uint32_t), 0) <= 0) {
+        return -1;
+    }
+
+    if (send(socket_cpu, &pcb->program_counter, sizeof(uint32_t), 0) <= 0) {
+        return -1;
+    }
+
+    uint32_t quantum = 0;
+
+    if (config_kernel->planification_algorithm == PLAN_RR) {
+        quantum = pcb->quantum_restante > 0 ? pcb->quantum_restante : config_kernel->rr_quantum;
+    } else if (config_kernel->planification_algorithm == PLAN_CMN &&
+               config_kernel->algoritmos_por_cola != NULL &&
+               prioridad_en_rango(pcb->prioridad) &&
+               config_kernel->algoritmos_por_cola[pcb->prioridad] == COLA_RR) {
+        quantum = pcb->quantum_restante > 0 ? pcb->quantum_restante : config_kernel->rr_quantum;
+    }
+
+    if (send(socket_cpu, &quantum, sizeof(uint32_t), 0) <= 0) {
+        return -1;
+    }
+
+    return 0;
+}*/
+static int enviar_proceso_a_cpu(t_cpu_conectada* cpu, t_pcb* pcb) {
+    if (cpu == NULL || pcb == NULL) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&cpu->mutex);
+    int socket_cpu = cpu->socket;
+    bool conectada = cpu->conectada;
+    pthread_mutex_unlock(&cpu->mutex);
+
+    if (!conectada || socket_cpu < 0) {
         return -1;
     }
 
@@ -1090,7 +1759,7 @@ static char* recibir_string_de_cpu(int socket_cpu) {
     return texto;
 }
 
-static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo, bool* quantum) {
+/*static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo, bool* quantum) {
     if (pcb == NULL || bloqueo == NULL || finalizo == NULL || quantum == NULL) {
         return -1;
     }
@@ -1173,9 +1842,122 @@ static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo, bool
 
     log_error(logger, "Operacion desconocida recibida desde CPU: %d", operacion);
     return -1;
+}*/
+static int recibir_respuesta_cpu(t_cpu_conectada* cpu, t_pcb* pcb, bool* bloqueo, bool* finalizo, bool* quantum, bool* desalojado_por_compactacion) {
+    if (cpu == NULL || pcb == NULL || bloqueo == NULL || finalizo == NULL || quantum == NULL || desalojado_por_compactacion == NULL) {
+        return -1;
+    }
+
+    *bloqueo = false;
+    *finalizo = false;
+    *quantum = false;
+    *desalojado_por_compactacion = false;
+
+    pthread_mutex_lock(&cpu->mutex);
+    int socket_cpu = cpu->socket;
+    bool conectada = cpu->conectada;
+    pthread_mutex_unlock(&cpu->mutex);
+
+    if (!conectada || socket_cpu < 0) {
+        return -1;
+    }
+
+    int operacion = 0;
+    uint32_t pid = 0;
+    uint32_t pc = 0;
+
+    if (recv(socket_cpu, &operacion, sizeof(int), MSG_WAITALL) <= 0) {
+        return -1;
+    }
+
+    if (recv(socket_cpu, &pid, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+        return -1;
+    }
+
+    if (recv(socket_cpu, &pc, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+        return -1;
+    }
+
+    pcb->program_counter = pc;
+
+    if (pid != pcb->pid) {
+        log_error(logger, "CPU %d respondió PID inesperado: esperado %u, recibido %u",
+                  cpu->id_cpu, pcb->pid, pid);
+        return -1;
+    }
+
+    if (operacion == OP_CPU_FINISHED) {
+        *finalizo = true;
+        *bloqueo = false;
+        return 0;
+    }
+
+    if (operacion == OP_CPU_ERROR) {
+        *finalizo = true;
+        *bloqueo = false;
+        return 0;
+    }
+
+    if (operacion == OP_CPU_QUANTUM_EXCEEDED) {
+        *finalizo = false;
+        *bloqueo = false;
+        *quantum = true;
+        log_info(logger, "## (%u) - Desalojado por fin de quantum", pcb->pid);
+        return 0;
+    }
+    if (operacion == OP_CPU_INTERRUPTED) {
+        bool por_compactacion = false;
+
+        pthread_mutex_lock(&cpu->mutex);
+        por_compactacion = cpu->interrupcion_por_compactacion;
+        pthread_mutex_unlock(&cpu->mutex);
+
+        *finalizo = false;
+        *bloqueo = false;
+
+        if (por_compactacion) {
+            *desalojado_por_compactacion = true;
+        } else {
+            /*
+            * Interrupción normal, por ejemplo por prioridad.
+            * La tratamos como desalojo común y vuelve al final de READY.
+            */
+            *quantum = true;
+        }
+
+        return 0;
+    }
+
+    if (operacion == OP_CPU_SYSCALL) {
+        char* nombre_syscall = recibir_string_de_cpu(socket_cpu);
+        char* arg1 = recibir_string_de_cpu(socket_cpu);
+        char* arg2 = recibir_string_de_cpu(socket_cpu);
+
+        if (nombre_syscall == NULL || arg1 == NULL || arg2 == NULL) {
+            free(nombre_syscall);
+            free(arg1);
+            free(arg2);
+            return -1;
+        }
+
+        log_info(logger, "## (%u) - Solicitó syscall: %s", pcb->pid, nombre_syscall);
+
+        manejar_syscall(cpu, pcb, nombre_syscall, arg1, arg2, bloqueo, finalizo);
+
+        free(nombre_syscall);
+        free(arg1);
+        free(arg2);
+
+        return 0;
+    }
+
+    log_error(logger, "Operacion desconocida recibida desde CPU %d: %d",
+              cpu->id_cpu, operacion);
+
+    return -1;
 }
 
-static void manejar_syscall(t_pcb* pcb, const char* nombre_syscall, const char* arg1, const char* arg2, bool* bloqueo, bool* finalizo) {
+static void manejar_syscall(t_cpu_conectada* cpu, t_pcb* pcb,const char* nombre_syscall,const char* arg1, const char* arg2,bool* bloqueo, bool* finalizo) {
     *finalizo = false;
     *bloqueo = true;
 
@@ -1259,19 +2041,14 @@ static void manejar_syscall(t_pcb* pcb, const char* nombre_syscall, const char* 
             int resultado = crear_segmento_en_memoria(pcb->pid, id_segmento, tamanio, &base, &limite);
 
             if (resultado == MEM_RESULT_NECESITA_COMPACTACION) {
-                log_info(logger, "## Inicio de compactación");
-
-                int resultado_compactacion = solicitar_compactacion_memoria();
+                int resultado_compactacion = manejar_compactacion_scheduler(cpu);
 
                 if (resultado_compactacion == MEM_RESULT_OK) {
-                    log_info(logger, "## Fin de compactación");
-
                     base = 0;
                     limite = 0;
 
                     resultado = crear_segmento_en_memoria(pcb->pid, id_segmento, tamanio, &base, &limite);
                 } else {
-                    log_error(logger, "## Error durante compactación");
                     resultado = MEM_RESULT_ERROR;
                 }
             }
@@ -1570,6 +2347,7 @@ static void desbloquear_proceso_por_io(t_pcb* pcb) {
         pthread_mutex_unlock(&mutex_cola_susp_ready);
 
         log_info(logger, "## (%u) Pasa del estado SUSP. BLOCK al estado SUSP. READY", pcb->pid);
+        intentar_desuspender_procesos();
     }
 }
 
@@ -1803,6 +2581,7 @@ static bool manejar_mutex_lock(t_pcb* pcb, const char* nombre_mutex) {
     }
 
     queue_push(mutex->cola_bloqueados, pcb);
+    bloquear_proceso(pcb);
 
     pthread_mutex_unlock(&mutex_lista_mutex_kernel);
 
@@ -1881,9 +2660,13 @@ static void liberar_recursos(void) {
         socket_kernel_memory = -1;
     }
 
-    if (socket_cpu_dispatch >= 0) {
+    /*if (socket_cpu_dispatch >= 0) {
     close(socket_cpu_dispatch);
     socket_cpu_dispatch = -1;
+    }*/
+    if (lista_cpus != NULL) {
+        list_destroy_and_destroy_elements(lista_cpus, destruir_cpu);
+        lista_cpus = NULL;
     }
     if (socket_io_sleep >= 0) {
     close(socket_io_sleep);
@@ -1939,18 +2722,25 @@ static void liberar_recursos(void) {
     pthread_mutex_destroy(&mutex_cola_ready_fifo);
     pthread_mutex_destroy(&mutex_cola_ready_rr);
     pthread_mutex_destroy(&mutex_cola_exec);
-    pthread_mutex_destroy(&mutex_socket_cpu);
+    //pthread_mutex_destroy(&mutex_socket_cpu);
+    pthread_mutex_destroy(&mutex_lista_cpus);
     pthread_mutex_destroy(&mutex_socket_kernel_memory);
     pthread_mutex_destroy(&mutex_sockets_io);
     pthread_mutex_destroy(&mutex_io_sleep);
     pthread_mutex_destroy(&mutex_io_stdout);
     pthread_mutex_destroy(&mutex_io_stdin);
     pthread_mutex_destroy(&mutex_lista_mutex_kernel);
+    pthread_mutex_destroy(&mutex_compactacion);
+    pthread_cond_destroy(&cond_fin_compactacion);
+
+    pthread_mutex_destroy(&mutex_desalojos_compactacion);
+    pthread_cond_destroy(&cond_desalojos_compactacion);
 
     sem_destroy(&sem_procesos_new);
     sem_destroy(&sem_procesos_ready);
     sem_destroy(&sem_grado_multiprogramacion);
-    sem_destroy(&sem_cpu_conectada);
+    //sem_destroy(&sem_cpu_conectada);
+    sem_destroy(&sem_cpus_libres);
 }
 
 // Funciones auxiliares de planificación
@@ -2038,7 +2828,7 @@ static t_pcb* buscar_pcb_por_pid(uint32_t pid) {
     return NULL;
 }
 
-static bool hay_proceso_mayor_prioridad_ready(t_pcb* pcb_en_exec) {
+/*static bool hay_proceso_mayor_prioridad_ready(t_pcb* pcb_en_exec) {
     if (pcb_en_exec == NULL || config_kernel == NULL ||
         !config_kernel->queue_preemption ||
         config_kernel->planification_algorithm != PLAN_CMN) {
@@ -2055,7 +2845,7 @@ static bool hay_proceso_mayor_prioridad_ready(t_pcb* pcb_en_exec) {
     }
 
     return false;
-}
+}*/
 
 static void* hilo_aging_cmn(void* arg) {
     (void)arg;
@@ -2164,6 +2954,7 @@ static void* hilo_suspension_timeout(void* arg) {
         list_add(cola_susp_block, pcb);
         pthread_mutex_unlock(&mutex_cola_susp_block);
 
+        sem_post(&sem_grado_multiprogramacion);
         log_info(logger, "## (%u) Pasa del estado BLOCK al estado SUSP. BLOCK", pcb->pid);
     } else {
         pthread_mutex_unlock(&mutex_cola_block);
@@ -2220,7 +3011,7 @@ static bool comparar_prioridad_tiempo(void* a, void* b) {
     t_pcb* pcb_b = (t_pcb*)b;
 
     if (pcb_a->prioridad != pcb_b->prioridad) {
-        return pcb_a->prioridad > pcb_b->prioridad;
+        return pcb_a->prioridad < pcb_b->prioridad;
     }
     return pcb_a->tiempo_suspendido > pcb_b->tiempo_suspendido;
 }
