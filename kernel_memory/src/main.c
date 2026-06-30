@@ -1915,9 +1915,12 @@ void* atender_cliente(void *arg)
 		}
 		return NULL;
 	case OP_HANDSHAKE_SCHEDULER:
-		registrar_scheduler(socket_cliente);
-		log_info(logger, "## Kernel Scheduler Conectado - FD del socket: %d", socket_cliente);
-		break;
+    log_info(logger, "## Kernel Scheduler Conectado - FD del socket: %d", socket_cliente);
+    break;
+
+	case OP_HANDSHAKE_SCHEDULER_NOTIF:
+    registrar_scheduler(socket_cliente);
+    return NULL;
 	case OP_HANDSHAKE_STICK: {
 		uint32_t tamanio_stick = 0;
 

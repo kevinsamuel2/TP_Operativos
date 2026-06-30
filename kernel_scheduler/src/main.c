@@ -8,6 +8,9 @@
 static t_log* logger;
 static t_config_kernel* config_kernel;
 static int socket_kernel_memory = -1;
+static int socket_notif_memoria = -1;
+static bool bsod_en_curso = false;
+static pthread_mutex_t mutex_bsod = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t mutex_socket_kernel_memory;
 //static int socket_cpu_dispatch = -1;
 //static pthread_mutex_t mutex_socket_cpu;
@@ -91,6 +94,10 @@ static t_planification_algorithm parsear_planification_algorithm(const char* val
 static int parsear_queues_algorithms(const char* raw, t_algoritmo_cola** algoritmos, uint32_t* cantidad);
 static void inicializar_colas_cmn(void);
 static void destruir_colas_cmn(void);
+static int conectar_a_memoria_notificaciones(void);
+static void* hilo_escucha_notificaciones_memoria(void* arg);
+static void disparar_bsod(void);
+static void finalizar_todos_los_procesos_bsod(void);
 static bool prioridad_en_rango(uint32_t prioridad);
 static void inicializar_logger(void);
 static int conectar_a_memoria(void);
@@ -767,11 +774,29 @@ static void conectar_e_iniciar_servidor(char* proceso_inicial) {
         liberar_recursos();
         exit(EXIT_FAILURE);
     }
-
     iniciar_planificadores();
+
+    if (conectar_a_memoria_notificaciones() != 0) {
+        log_error(logger, "Error al conectar el canal de notificaciones con Kernel Memory");
+        liberar_recursos();
+        exit(EXIT_FAILURE);
+    }
+    pthread_t hilo_notif;
+    if (pthread_create(&hilo_notif, NULL, hilo_escucha_notificaciones_memoria, NULL) != 0) {
+        log_error(logger, "No se pudo crear el hilo de escucha de notificaciones de memoria");
+        liberar_recursos();
+        exit(EXIT_FAILURE);
+    }
+    pthread_detach(hilo_notif);
+
     crear_procesos_iniciales(proceso_inicial);
     iniciar_servidor();
+    crear_procesos_iniciales(proceso_inicial);
+    iniciar_servidor();
+
 }
+
+
 
 static t_planification_algorithm parsear_planification_algorithm(const char* valor) {
     if (valor == NULL) {
@@ -958,6 +983,108 @@ static int conectar_a_memoria(void) {
     }
     log_info(logger, "## Conectado a Kernel Memory");
     return 0;
+}
+static int conectar_a_memoria_notificaciones(void) {
+    socket_notif_memoria = crear_conexion(config_kernel->ip_memoria, config_kernel->puerto_memoria);
+    if (socket_notif_memoria < 0) {
+        return -1;
+    }
+    int operacion = OP_HANDSHAKE_SCHEDULER_NOTIF;
+    if (send(socket_notif_memoria, &operacion, sizeof(operacion), 0) != sizeof(operacion)) {
+        close(socket_notif_memoria);
+        socket_notif_memoria = -1;
+        return -1;
+    }
+    return 0;
+}
+static void* hilo_escucha_notificaciones_memoria(void* arg) {
+    (void)arg;
+
+    int operacion;
+    while (recv(socket_notif_memoria, &operacion, sizeof(int), MSG_WAITALL) > 0) {
+        switch (operacion) {
+            case OP_MEMORY_ADDED:
+                // Se conecto un Memory Stick nuevo: el mediano plazo intenta desuspender
+                log_info(logger, "## Kernel Memory informo memoria disponible");
+                intentar_desuspender_procesos();
+                break;
+
+            case OP_MEMORY_CORRUPTED:
+                // Se desconecto un Memory Stick: memoria corrupta -> BSOD
+                disparar_bsod();
+                break;
+
+            default:
+                log_warning(logger, "Notificacion de memoria desconocida: %d", operacion);
+                break;
+        }
+    }
+
+    log_warning(logger, "Se cerro el canal de notificaciones con Kernel Memory");
+    return NULL;
+}
+
+static void finalizar_pcb_bsod(t_pcb* pcb) {
+    if (pcb == NULL) {
+        return;
+    }
+    log_info(logger, "## (%u) finalizó su ejecución con motivo de BSOD", pcb->pid);
+    free(pcb);
+}
+
+static void drenar_queue_bsod(t_queue* cola, pthread_mutex_t* mtx) {
+    if (cola == NULL) {
+        return;
+    }
+    pthread_mutex_lock(mtx);
+    while (!queue_is_empty(cola)) {
+        finalizar_pcb_bsod(queue_pop(cola));
+    }
+    pthread_mutex_unlock(mtx);
+}
+
+static void drenar_lista_bsod(t_list* lista, pthread_mutex_t* mtx) {
+    if (lista == NULL) {
+        return;
+    }
+    pthread_mutex_lock(mtx);
+    while (list_size(lista) > 0) {
+        finalizar_pcb_bsod(list_remove(lista, 0));
+    }
+    pthread_mutex_unlock(mtx);
+}
+
+static void finalizar_todos_los_procesos_bsod(void) {
+    drenar_queue_bsod(cola_new, &mutex_cola_new);
+    drenar_queue_bsod(cola_ready_fifo, &mutex_cola_ready_fifo);
+    drenar_queue_bsod(cola_ready_rr, &mutex_cola_ready_rr);
+
+    if (colas_ready_cmn != NULL) {
+        for (uint32_t i = 0; i < config_kernel->cantidad_colas; i++) {
+            drenar_queue_bsod(colas_ready_cmn[i], &mutex_colas_ready_cmn[i]);
+        }
+    }
+
+    drenar_lista_bsod(cola_exec, &mutex_cola_exec);
+    drenar_lista_bsod(cola_block, &mutex_cola_block);
+    drenar_lista_bsod(cola_susp_block, &mutex_cola_susp_block);
+    drenar_lista_bsod(cola_susp_ready, &mutex_cola_susp_ready);
+}
+
+static void disparar_bsod(void) {
+    pthread_mutex_lock(&mutex_bsod);
+    if (bsod_en_curso) {              // evita re-entrar si llegan 2 avisos
+        pthread_mutex_unlock(&mutex_bsod);
+        return;
+    }
+    bsod_en_curso = true;
+    pthread_mutex_unlock(&mutex_bsod);
+
+    log_error(logger, "## Se detectó corrupción en memoria - Iniciando Blue Screen of Death (BSOD)");
+    finalizar_todos_los_procesos_bsod();
+    log_error(logger, "## Kernel Scheduler finalizado con motivo de BSOD");
+
+    exit(EXIT_FAILURE);
 }
 
 static int crear_segmento_en_memoria(uint32_t pid, uint32_t id_segmento, uint32_t tamanio,
@@ -1404,6 +1531,14 @@ static void evaluar_desalojo_por_prioridad(t_pcb* pcb_ready) {
     if (cpu == NULL) {
         return;
     }
+
+    pthread_mutex_lock(&cpu->mutex);
+    uint32_t pid_desalojado = cpu->pcb_actual != NULL ? cpu->pcb_actual->pid : 0;
+    uint32_t prioridad_desalojado = cpu->pcb_actual != NULL ? cpu->pcb_actual->prioridad : 0;
+    pthread_mutex_unlock(&cpu->mutex);
+
+    log_info(logger, "## (%u) Prioridad: %u - Desalojado por cola más prioritaria por el proceso (%u) con prioridad %u",
+             pid_desalojado, prioridad_desalojado, pcb_ready->pid, pcb_ready->prioridad);
 
     solicitar_interrupcion_cpu(cpu, false);
 }
