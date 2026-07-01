@@ -53,7 +53,7 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(
     {
         char* texto_instruccion = NULL;
 
-        log_info(logger, "## PID: %u - FETCH - Program Counter: %u", pid, registros->pc);
+        log_info(logger, "## PID: %u - FETCH - Program Counter: %u.", pid, registros->pc);
 
         if (solicitar_instruccion(pid, registros->pc, &texto_instruccion) != 0)
         {

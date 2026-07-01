@@ -1979,9 +1979,16 @@ void* atender_cliente(void *arg)
 		operacion, OP_HANDSHAKE_CPU, OP_HANDSHAKE_SWAP, OP_HANDSHAKE_SCHEDULER, OP_HANDSHAKE_STICK);
 
 	switch (operacion) {
-	case OP_HANDSHAKE_CPU:
-		log_info(logger, "## CPU Conectada");
+	case OP_HANDSHAKE_CPU: {
+		int id_cpu = 0;
+		if (recv(socket_cliente, &id_cpu, sizeof(id_cpu), MSG_WAITALL) != sizeof(id_cpu)) {
+			log_error(logger, "Error recibiendo ID de CPU");
+			close(socket_cliente);
+			return NULL;
+		}
+		log_info(logger, "## CPU %d Conectada", id_cpu);
 		break;
+	}
 	case OP_HANDSHAKE_SWAP:
 		registrar_swap(socket_cliente);
 		log_info(logger, "## SWAP Conectado");

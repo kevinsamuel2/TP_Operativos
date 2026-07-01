@@ -189,7 +189,17 @@ int conectar_a_kernel_memory(void)
         return -1;
     }
 
-    log_info(logger, "CPU identificada ante Kernel Memory");
+    int id_cpu_num = atoi(config_cpu->id_cpu);
+    resultado = send(socket_kernel_memory, &id_cpu_num, sizeof(int), 0);
+    if (resultado <= 0)
+    {
+        log_error(logger, "Error enviando ID de CPU a Kernel Memory");
+        close(socket_kernel_memory);
+        socket_kernel_memory = -1;
+        return -1;
+    }
+
+    log_info(logger, "CPU identificada ante Kernel Memory: %d", id_cpu_num);
     return 0;
 }
 

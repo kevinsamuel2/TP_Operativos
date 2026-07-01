@@ -1583,7 +1583,7 @@ static void evaluar_desalojo_por_prioridad(t_pcb* pcb_ready) {
     uint32_t prioridad_desalojado = cpu->pcb_actual != NULL ? cpu->pcb_actual->prioridad : 0;
     pthread_mutex_unlock(&cpu->mutex);
 
-    log_info(logger, "## (%u) Prioridad: %u - Desalojado por cola más prioritaria por el proceso (%u) con prioridad %u",
+    log_info(logger, "## (%u) Prioridad: %u - Desalojado por cola más prioritaria por el proceso %u con prioridad %u",
              pid_desalojado, prioridad_desalojado, pcb_ready->pid, pcb_ready->prioridad);
 
     solicitar_interrupcion_cpu(cpu, false);
@@ -2521,6 +2521,7 @@ static void desbloquear_proceso_por_io(t_pcb* pcb) {
 
     if (estaba_en_block) {
         encolar_en_ready_por_algoritmo(pcb);
+        log_info(logger, "## (%u) finalizó IO y pasa a READY", pcb->pid);
         log_info(logger, "## (%u) Pasa del estado BLOCK al estado READY", pcb->pid);
         return;
     }
@@ -2537,6 +2538,7 @@ static void desbloquear_proceso_por_io(t_pcb* pcb) {
         list_add(cola_susp_ready, pcb);
         pthread_mutex_unlock(&mutex_cola_susp_ready);
 
+        log_info(logger, "## (%u) finalizó IO y pasa a SUSP. READY", pcb->pid);
         log_info(logger, "## (%u) Pasa del estado SUSP. BLOCK al estado SUSP. READY", pcb->pid);
         intentar_desuspender_procesos();
     }
@@ -2762,7 +2764,7 @@ static bool manejar_mutex_lock(t_pcb* pcb, const char* nombre_mutex) {
 
         pthread_mutex_unlock(&mutex_lista_mutex_kernel);
 
-        log_info(logger, "## %u Toma el mutex %s", pcb->pid, nombre_mutex);
+        log_info(logger, "## (%u) Toma el Mutex %s", pcb->pid, nombre_mutex);
         return false;
     }
 
@@ -2818,8 +2820,8 @@ static void manejar_mutex_unlock(t_pcb* pcb, const char* nombre_mutex) {
 
         desbloquear_proceso_por_io(pcb_desbloqueado);
 
-        log_info(logger, "## %u Toma el mutex %s", pcb_desbloqueado->pid, nombre_mutex);
-        log_info(logger, "## %u Libera el mutex %s", pcb->pid, nombre_mutex);
+        log_info(logger, "## (%u) Toma el Mutex %s", pcb_desbloqueado->pid, nombre_mutex);
+        log_info(logger, "## (%u) Libera el Mutex %s", pcb->pid, nombre_mutex);
         return;
     }
 
@@ -2828,7 +2830,7 @@ static void manejar_mutex_unlock(t_pcb* pcb, const char* nombre_mutex) {
 
     pthread_mutex_unlock(&mutex_lista_mutex_kernel);
 
-    log_info(logger, "## %u Libera el mutex %s", pcb->pid, nombre_mutex);
+    log_info(logger, "## (%u) Libera el Mutex %s", pcb->pid, nombre_mutex);
 }
 
 static void destruir_mutex_kernel(void* elemento) {
@@ -2943,7 +2945,7 @@ static void registrar_cambio_prioridad(t_pcb* pcb, uint32_t nueva_prioridad) {
 
     uint32_t anterior = pcb->prioridad;
     pcb->prioridad = nueva_prioridad;
-    log_info(logger, "## %u Cambio de prioridad: %u %u", pcb->pid, anterior, nueva_prioridad);
+    log_info(logger, "## %u Cambio de prioridad: %u - %u", pcb->pid, anterior, nueva_prioridad);
 }
 
 static t_pcb* buscar_pcb_en_lista(t_list* lista, uint32_t pid) {
