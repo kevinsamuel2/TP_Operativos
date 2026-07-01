@@ -6,6 +6,7 @@
 #define OP_HANDSHAKE_SCHEDULER 3
 #define OP_HANDSHAKE_IO 4
 #define OP_HANDSHAKE_STICK 5
+#define OP_HANDSHAKE_SCHEDULER_NOTIF 6
 
 // Operaciones
 #define OP_CREATE_PROCESS 10
@@ -33,12 +34,13 @@
 #define OP_SUSPEND_PROCESS 28
 #define OP_DESUSPEND_PROCESS 29
 
-// Kernel Scheduler <-> IO (mismo socket dedicado, valores pueden coincidir con memoria)
-#define OP_IO_SLEEP 10
-#define OP_IO_STDOUT 11
-#define OP_IO_STDIN 12
-#define OP_IO_ACK 20
-#define OP_IO_STDIN_RESULT 21
+#define OP_GET_CONTEXT 30
+#define OP_UPDATE_CONTEXT 31
+
+#define OP_CPU_INTERRUPT 32
+#define OP_CPU_INTERRUPTED 33
+
+
 
 // Kernel Scheduler <-> IO
 #define OP_IO_SLEEP 10
@@ -46,6 +48,8 @@
 #define OP_IO_STDIN 12
 #define OP_IO_ACK 20
 #define OP_IO_STDIN_RESULT 21
+
+
 
 // Resultados de memoria
 #define MEM_RESULT_ERROR 0
