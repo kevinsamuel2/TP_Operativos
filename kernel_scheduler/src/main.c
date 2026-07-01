@@ -80,13 +80,13 @@ typedef struct {
 } t_sleep_args;
 typedef struct {
     t_pcb* pcb;
-    char arg1[64];
-    char arg2[64];
+    uint32_t direccion_fisica;
+    uint32_t tamanio;
 } t_stdout_args;
 typedef struct {
     t_pcb* pcb;
-    char arg1[64];
-    char arg2[64];
+    uint32_t direccion_fisica;
+    uint32_t tamanio;
 } t_stdin_args;
 
 static int cargar_configuracion(char* config_path);
@@ -1259,6 +1259,59 @@ static int enviar_operacion_memoria_pid(int operacion, uint32_t pid, int* result
     return ok ? 0 : -1;
 }
 
+static int leer_memoria_desde_km(uint32_t pid, uint32_t direccion_fisica, uint32_t tamanio, void* buffer) {
+    if (socket_kernel_memory < 0 || buffer == NULL || tamanio == 0) {
+        return MEM_RESULT_ERROR;
+    }
+
+    int operacion = OP_READ_MEMORY_MOCK;
+    int pid_int = (int)pid;
+    int dir_int = (int)direccion_fisica;
+    int tam_int = (int)tamanio;
+    int respuesta = 0;
+
+    pthread_mutex_lock(&mutex_socket_kernel_memory);
+
+    bool ok = send(socket_kernel_memory, &operacion, sizeof(int), 0) > 0 &&
+              send(socket_kernel_memory, &pid_int, sizeof(int), 0) > 0 &&
+              send(socket_kernel_memory, &dir_int, sizeof(int), 0) > 0 &&
+              send(socket_kernel_memory, &tam_int, sizeof(int), 0) > 0 &&
+              recv(socket_kernel_memory, &respuesta, sizeof(int), MSG_WAITALL) > 0;
+
+    if (ok && respuesta == 1) {
+        ok = recv(socket_kernel_memory, buffer, (size_t)tam_int, MSG_WAITALL) == tam_int;
+    }
+
+    pthread_mutex_unlock(&mutex_socket_kernel_memory);
+
+    return ok && respuesta == 1 ? MEM_RESULT_OK : MEM_RESULT_ERROR;
+}
+
+static int escribir_memoria_en_km(uint32_t pid, uint32_t direccion_fisica, uint32_t tamanio, const void* buffer) {
+    if (socket_kernel_memory < 0 || buffer == NULL || tamanio == 0) {
+        return MEM_RESULT_ERROR;
+    }
+
+    int operacion = OP_WRITE_MEMORY_MOCK;
+    int pid_int = (int)pid;
+    int dir_int = (int)direccion_fisica;
+    int tam_int = (int)tamanio;
+    int respuesta = 0;
+
+    pthread_mutex_lock(&mutex_socket_kernel_memory);
+
+    bool ok = send(socket_kernel_memory, &operacion, sizeof(int), 0) > 0 &&
+              send(socket_kernel_memory, &pid_int, sizeof(int), 0) > 0 &&
+              send(socket_kernel_memory, &dir_int, sizeof(int), 0) > 0 &&
+              send(socket_kernel_memory, &tam_int, sizeof(int), 0) > 0 &&
+              send(socket_kernel_memory, buffer, (size_t)tam_int, 0) == tam_int &&
+              recv(socket_kernel_memory, &respuesta, sizeof(int), MSG_WAITALL) > 0;
+
+    pthread_mutex_unlock(&mutex_socket_kernel_memory);
+
+    return ok && respuesta == 1 ? MEM_RESULT_OK : MEM_RESULT_ERROR;
+}
+
 static int suspender_proceso_en_memoria(uint32_t pid) {
     int resultado = MEM_RESULT_ERROR;
 
@@ -2181,11 +2234,23 @@ static void manejar_syscall(t_cpu_conectada* cpu, t_pcb* pcb,const char* nombre_
     }
 
     if (strcmp(nombre_syscall, "STDOUT") == 0) {
+        if (!solo_digitos(arg1) || !solo_digitos(arg2)) {
+            log_error(logger, "STDOUT invalido para PID %u. Argumentos: %s %s",
+                      pcb->pid, arg1, arg2);
+            *bloqueo = false;
+            return;
+        }
         iniciar_stdout(pcb, arg1, arg2);
         return;
     }
 
     if (strcmp(nombre_syscall, "STDIN") == 0) {
+        if (!solo_digitos(arg1) || !solo_digitos(arg2)) {
+            log_error(logger, "STDIN invalido para PID %u. Argumentos: %s %s",
+                      pcb->pid, arg1, arg2);
+            *bloqueo = false;
+            return;
+        }
         iniciar_stdin(pcb, arg1, arg2);
         return;
     }
@@ -2555,11 +2620,14 @@ static void iniciar_stdout(t_pcb* pcb, const char* arg1, const char* arg2) {
     }
 
     args->pcb = pcb;
-    strncpy(args->arg1, arg1, sizeof(args->arg1) - 1);
-    args->arg1[sizeof(args->arg1) - 1] = '\0';
+    args->direccion_fisica = (uint32_t)strtoul(arg1, NULL, 10);
+    args->tamanio = (uint32_t)strtoul(arg2, NULL, 10);
 
-    strncpy(args->arg2, arg2, sizeof(args->arg2) - 1);
-    args->arg2[sizeof(args->arg2) - 1] = '\0';
+    if (args->tamanio == 0) {
+        log_error(logger, "STDOUT con tamanio invalido para PID %u", pcb->pid);
+        free(args);
+        return;
+    }
 
     pthread_t hilo;
     pthread_attr_t attr;
@@ -2578,26 +2646,36 @@ static void iniciar_stdout(t_pcb* pcb, const char* arg1, const char* arg2) {
 static void* hilo_stdout(void* arg) {
     t_stdout_args* args = (t_stdout_args*)arg;
     t_pcb* pcb = args->pcb;
-
-    char texto[256];
-    if (args->arg2[0] != '\0') {
-        snprintf(texto, sizeof(texto), "%s %s", args->arg1, args->arg2);
-    } else {
-        snprintf(texto, sizeof(texto), "%s", args->arg1);
-    }
+    uint32_t direccion_fisica = args->direccion_fisica;
+    uint32_t tamanio = args->tamanio;
 
     free(args);
+
+    char* texto = malloc(tamanio);
+    if (texto == NULL) {
+        log_error(logger, "No se pudo reservar buffer para STDOUT del PID %u", pcb->pid);
+        return NULL;
+    }
+
+    if (leer_memoria_desde_km(pcb->pid, direccion_fisica, tamanio, texto) != MEM_RESULT_OK) {
+        log_error(logger, "Error leyendo memoria para STDOUT del PID %u", pcb->pid);
+        free(texto);
+        return NULL;
+    }
 
     int32_t respuesta = 0;
     int32_t pid_respuesta = 0;
     int32_t pid = (int32_t)pcb->pid;
-    int32_t longitud_texto = (int32_t)strlen(texto);
+    int32_t longitud_texto = (int32_t)tamanio;
 
     if (!enviar_solicitud_io("STDOUT", OP_IO_STDOUT, pid, longitud_texto, texto,
-                             (size_t)longitud_texto, &respuesta, &pid_respuesta)) {
+                             (size_t)tamanio, &respuesta, &pid_respuesta)) {
         log_error(logger, "Error en solicitud STDOUT para PID %u", pcb->pid);
+        free(texto);
         return NULL;
     }
+
+    free(texto);
 
     if (respuesta != OP_IO_ACK || pid_respuesta != pid) {
         log_error(logger, "Respuesta invalida de IO STDOUT para PID %u", pcb->pid);
@@ -2619,12 +2697,14 @@ static void iniciar_stdin(t_pcb* pcb, const char* arg1, const char* arg2) {
     }
 
     args->pcb = pcb;
+    args->direccion_fisica = (uint32_t)strtoul(arg1, NULL, 10);
+    args->tamanio = (uint32_t)strtoul(arg2, NULL, 10);
 
-    strncpy(args->arg1, arg1, sizeof(args->arg1) - 1);
-    args->arg1[sizeof(args->arg1) - 1] = '\0';
-
-    strncpy(args->arg2, arg2, sizeof(args->arg2) - 1);
-    args->arg2[sizeof(args->arg2) - 1] = '\0';
+    if (args->tamanio == 0) {
+        log_error(logger, "STDIN con tamanio invalido para PID %u", pcb->pid);
+        free(args);
+        return;
+    }
 
     pthread_t hilo;
     pthread_attr_t attr;
@@ -2643,8 +2723,9 @@ static void iniciar_stdin(t_pcb* pcb, const char* arg1, const char* arg2) {
 static void* hilo_stdin(void* arg) {
     t_stdin_args* args = (t_stdin_args*)arg;
     t_pcb* pcb = args->pcb;
-    int32_t tamanio = (int32_t)strtol(args->arg2, NULL, 10);
-    (void)args->arg1;
+    uint32_t direccion_fisica = args->direccion_fisica;
+    uint32_t tamanio = args->tamanio;
+
     free(args);
 
     int socket_io = obtener_socket_io("STDIN");
@@ -2665,7 +2746,7 @@ static void* hilo_stdin(void* arg) {
     pthread_mutex_lock(mutex_io);
     ok = enviar_int32_a_socket(socket_io, OP_IO_STDIN) &&
          enviar_int32_a_socket(socket_io, pid) &&
-         enviar_int32_a_socket(socket_io, tamanio);
+         enviar_int32_a_socket(socket_io, (int32_t)tamanio);
 
     if (ok) {
         ok = recibir_respuesta_io_stdin(socket_io, &respuesta, &pid_respuesta,
@@ -2685,7 +2766,19 @@ static void* hilo_stdin(void* arg) {
         return NULL;
     }
 
-    (void)tamanio_respuesta;
+    if (tamanio_respuesta > 0 && texto != NULL) {
+        uint32_t bytes_a_escribir = (uint32_t)tamanio_respuesta;
+        if (bytes_a_escribir > tamanio) {
+            bytes_a_escribir = tamanio;
+        }
+
+        if (escribir_memoria_en_km(pcb->pid, direccion_fisica, bytes_a_escribir, texto) != MEM_RESULT_OK) {
+            log_error(logger, "Error escribiendo memoria tras STDIN para PID %u", pcb->pid);
+            free(texto);
+            return NULL;
+        }
+    }
+
     free(texto);
     desbloquear_proceso_por_io(pcb);
     return NULL;

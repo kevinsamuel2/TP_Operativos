@@ -386,7 +386,25 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
         }
         else if (resultado == CICLO_SYSCALL)
         {
-            enviar_syscall_a_scheduler(pid, registros->pc, instruccion);
+            t_resultado_instruccion preparacion = preparar_syscall_para_scheduler(
+                pid, registros, &instruccion);
+
+            if (preparacion == RES_SEG_FAULT)
+            {
+                log_error(logger, "SEG_FAULT al preparar syscall %s - PID: %u",
+                          instruccion.opcode, pid);
+                enviar_resultado_a_scheduler(OP_CPU_ERROR, pid, registros->pc);
+            }
+            else if (preparacion != RES_CONTINUAR)
+            {
+                log_error(logger, "Error al preparar syscall %s - PID: %u",
+                          instruccion.opcode, pid);
+                enviar_resultado_a_scheduler(OP_CPU_ERROR, pid, registros->pc);
+            }
+            else
+            {
+                enviar_syscall_a_scheduler(pid, registros->pc, instruccion);
+            }
         }
         else if (resultado == CICLO_QUANTUM_EXCEEDED)
         {

@@ -46,4 +46,10 @@ t_resultado_instruccion ejecutar_instruccion(
     bool* pc_modificado
 );
 
+t_resultado_instruccion preparar_syscall_para_scheduler(
+    uint32_t pid,
+    t_registros_cpu* registros,
+    t_instruccion_decodificada* instruccion
+);
+
 #endif
