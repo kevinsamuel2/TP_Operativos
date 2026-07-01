@@ -1,5 +1,6 @@
 #include "instrucciones.h"
 #include "registros_cpu.h"
+#include "memoria_sticks_cpu.h"
 #include "memoria_cpu.h"
 #include "mmu_cpu.h"
 
@@ -297,7 +298,7 @@ static t_resultado_instruccion ejecutar_mov_in(
     {
         uint8_t valor_8 = 0;
 
-        if (solicitar_lectura_memoria_mock(pid, direccion_fisica, 1, &valor_8) != 0)
+        if (solicitar_lectura_memoria(pid, direccion_fisica, 1, &valor_8) != 0)
         {
             log_error(logger, "No se pudo leer memoria en MOV_IN");
             return RES_ERROR;
@@ -315,7 +316,7 @@ static t_resultado_instruccion ejecutar_mov_in(
     {
         uint32_t valor_32 = 0;
 
-        if (solicitar_lectura_memoria_mock(pid, direccion_fisica, 4, &valor_32) != 0)
+        if (solicitar_lectura_memoria(pid, direccion_fisica, 4, &valor_32) != 0)
         {
             log_error(logger, "No se pudo leer memoria en MOV_IN");
             return RES_ERROR;
@@ -372,7 +373,7 @@ static t_resultado_instruccion ejecutar_mov_out(
     {
         uint8_t valor_8 = (uint8_t)valor_registro;
 
-        if (solicitar_escritura_memoria_mock(pid, direccion_fisica, 1, &valor_8) != 0)
+        if (solicitar_escritura_memoria(pid, direccion_fisica, 1, &valor_8) != 0)
         {
             log_error(logger, "No se pudo escribir memoria en MOV_OUT");
             return RES_ERROR;
@@ -384,7 +385,7 @@ static t_resultado_instruccion ejecutar_mov_out(
     {
         uint32_t valor_32 = valor_registro;
 
-        if (solicitar_escritura_memoria_mock(pid, direccion_fisica, 4, &valor_32) != 0)
+        if (solicitar_escritura_memoria(pid, direccion_fisica, 4, &valor_32) != 0)
         {
             log_error(logger, "No se pudo escribir memoria en MOV_OUT");
             return RES_ERROR;
@@ -449,14 +450,14 @@ static t_resultado_instruccion ejecutar_copy_mem(
         return RES_ERROR;
     }
 
-    if (solicitar_lectura_memoria_mock(pid, direccion_fisica_origen, tamanio, buffer) != 0)
+    if (solicitar_lectura_memoria(pid, direccion_fisica_origen, tamanio, buffer) != 0)
     {
         free(buffer);
         log_error(logger, "No se pudo leer memoria en COPY_MEM");
         return RES_ERROR;
     }
 
-    if (solicitar_escritura_memoria_mock(pid, direccion_fisica_destino, tamanio, buffer) != 0)
+    if (solicitar_escritura_memoria(pid, direccion_fisica_destino, tamanio, buffer) != 0)
     {
         free(buffer);
         log_error(logger, "No se pudo escribir memoria en COPY_MEM");

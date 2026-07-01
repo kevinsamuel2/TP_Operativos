@@ -246,6 +246,52 @@ static bool solo_digitos(const char* s) {
     return true;
 }
 
+static pthread_mutex_t mutex_proximo_pid = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t proximo_pid = 1;
+
+static void registrar_pid_inicial(uint32_t pid) {
+    pthread_mutex_lock(&mutex_proximo_pid);
+    if (pid >= proximo_pid) {
+        proximo_pid = pid + 1;
+    }
+    pthread_mutex_unlock(&mutex_proximo_pid);
+}
+
+static uint32_t asignar_nuevo_pid(void) {
+    pthread_mutex_lock(&mutex_proximo_pid);
+    uint32_t pid = proximo_pid++;
+    pthread_mutex_unlock(&mutex_proximo_pid);
+    return pid;
+}
+
+static int crear_proceso_dinamico(const char* path_instrucciones, uint32_t prioridad) {
+    if (path_instrucciones == NULL || path_instrucciones[0] == '\0') {
+        return -1;
+    }
+
+    uint32_t pid = asignar_nuevo_pid();
+
+    if (crear_proceso_en_memoria(pid, path_instrucciones) != 0) {
+        log_error(logger, "INIT_PROC: no se pudo crear proceso %s en Kernel Memory", path_instrucciones);
+        return -1;
+    }
+
+    t_pcb* pcb = calloc(1, sizeof(t_pcb));
+    if (pcb == NULL) {
+        log_error(logger, "INIT_PROC: sin memoria para PCB de %s", path_instrucciones);
+        return -1;
+    }
+
+    pcb->pid = pid;
+    pcb->prioridad = prioridad;
+    pcb->prioridad_original = prioridad;
+    pcb->program_counter = 0;
+
+    encolar_en_new(pcb);
+    log_info(logger, "## INIT_PROC - PID: %u - Script: %s - Prioridad: %u", pid, path_instrucciones, prioridad);
+    return 0;
+}
+
 static int crear_proceso_en_memoria(uint32_t pid, const char* path_instrucciones) {
     if (socket_kernel_memory < 0 || path_instrucciones == NULL) {
         return -1;
@@ -329,6 +375,7 @@ static void crear_procesos_iniciales(const char* spec) {
             pcb->prioridad_original = 1;
             pcb->program_counter = 0;
 
+            registrar_pid_inicial((uint32_t)i);
             encolar_en_new(pcb);
         }
 
@@ -353,6 +400,7 @@ static void crear_procesos_iniciales(const char* spec) {
     pcb->prioridad_original = 1;
     pcb->program_counter = 0;
 
+    registrar_pid_inicial(pid);
     encolar_en_new(pcb);
 }
 
@@ -789,8 +837,6 @@ static void conectar_e_iniciar_servidor(char* proceso_inicial) {
     }
     pthread_detach(hilo_notif);
 
-    crear_procesos_iniciales(proceso_inicial);
-    iniciar_servidor();
     crear_procesos_iniciales(proceso_inicial);
     iniciar_servidor();
 
@@ -2114,12 +2160,22 @@ static void manejar_syscall(t_cpu_conectada* cpu, t_pcb* pcb,const char* nombre_
     }
 
     if (strcmp(nombre_syscall, "INIT_PROC") == 0) {
-        if (solo_digitos(arg1) && config_kernel->planification_algorithm == PLAN_CMN) {
-            uint32_t nueva_prioridad = (uint32_t)atoi(arg1);
-            if (prioridad_en_rango(nueva_prioridad)) {
-                registrar_cambio_prioridad(pcb, nueva_prioridad);
-            }
+        uint32_t prioridad = 1;
+
+        if (arg2 != NULL && solo_digitos(arg2)) {
+            prioridad = (uint32_t)atoi(arg2);
         }
+
+        if (!prioridad_en_rango(prioridad)) {
+            prioridad = 1;
+        }
+
+        if (arg1 == NULL || arg1[0] == '\0') {
+            log_error(logger, "INIT_PROC invalido para PID %u: falta script", pcb->pid);
+        } else if (crear_proceso_dinamico(arg1, prioridad) != 0) {
+            log_error(logger, "INIT_PROC fallo para PID %u con script %s", pcb->pid, arg1);
+        }
+
         *bloqueo = false;
         return;
     }

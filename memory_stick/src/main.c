@@ -163,11 +163,27 @@ void conectar_a_kernel_memory(void)
     log_info(logger, "## Conectado a Kernel Memory");
 }
 
+static int enviar_string_handshake(int socket, const char* texto)
+{
+    int longitud = (int)strlen(texto);
+
+    if (enviar_todo(socket, &longitud, sizeof(longitud)) != 0 ||
+        enviar_todo(socket, texto, (size_t)longitud) != 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
 void enviar_handshake_kernel_memory(void)
 {
+    const char* ip_escucha = "127.0.0.1";
     uint32_t handshake = OP_HANDSHAKE_STICK;
+
     if (enviar_todo(socket_kernel_memory, &handshake, sizeof(handshake)) != 0 ||
-        enviar_todo(socket_kernel_memory, &tamanio_memoria, sizeof(tamanio_memoria)) != 0) {
+        enviar_todo(socket_kernel_memory, &tamanio_memoria, sizeof(tamanio_memoria)) != 0 ||
+        enviar_string_handshake(socket_kernel_memory, ip_escucha) != 0 ||
+        enviar_string_handshake(socket_kernel_memory, puerto_escucha) != 0) {
         report_error("[STICK] Error enviando handshake a Kernel Memory");
     }
 }

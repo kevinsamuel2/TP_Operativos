@@ -2,6 +2,7 @@
 #include "instrucciones.h"
 #include "ciclo_instruccion.h"
 #include "mmu_cpu.h"
+#include "memoria_sticks_cpu.h"
 
 // Variables globales
 t_log* logger;
@@ -334,6 +335,13 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
             return;
         }
 
+        if (memoria_sticks_actualizar(socket_kernel_memory) != 0)
+        {
+            log_error(logger, "Error actualizando Memory Sticks desde Kernel Memory - PID: %u", pid);
+            enviar_resultado_a_scheduler(OP_CPU_ERROR, pid, pc);
+            continue;
+        }
+
         if (recibir_contexto_de_memoria(pid, registros) != 0)
         {
         log_error(logger, "Error recibiendo contexto desde Kernel Memory - PID: %u", pid);
@@ -497,6 +505,7 @@ static int enviar_syscall_a_scheduler(uint32_t pid, uint32_t pc, t_instruccion_d
 void liberar_recursos_cpu(void)
 {
     mmu_cpu_limpiar();
+    memoria_sticks_liberar();
 
     if (socket_kernel_scheduler >= 0)
     {
