@@ -108,6 +108,8 @@ typedef struct {
 	int socket;
 	uint32_t base_global;
 	uint32_t tamanio;
+	char *ip;
+	char *puerto;
 	pthread_mutex_t mutex_socket;
 } t_memory_stick_conectado;
 static t_list *memory_sticks;
@@ -244,10 +246,74 @@ uint32_t obtener_espacio_libre_real(void)
 // Guarda su socket, base global y tamaño en la lista memory_sticks
 // Agrega la memoria que aporta como hueco libre disponible
 // Actualiza memoria_total para que el próximo stick arranque despues
-bool registrar_memory_stick(int socket_cliente, uint32_t tamanio_stick) 
+static int recibir_string_cliente(int socket_cliente, char **texto_out)
+{
+	int longitud = 0;
+
+	if (recv(socket_cliente, &longitud, sizeof(int), MSG_WAITALL) <= 0 || longitud < 0) {
+		return -1;
+	}
+
+	char *buffer = malloc((size_t)longitud + 1);
+	if (buffer == NULL) {
+		return -1;
+	}
+
+	if (longitud > 0 && recv(socket_cliente, buffer, (size_t)longitud, MSG_WAITALL) <= 0) {
+		free(buffer);
+		return -1;
+	}
+
+	buffer[longitud] = '\0';
+	*texto_out = buffer;
+	return 0;
+}
+
+static void enviar_string_cliente(int socket_cliente, const char *texto)
+{
+	int longitud = (int)strlen(texto);
+	send(socket_cliente, &longitud, sizeof(int), 0);
+	send(socket_cliente, texto, (size_t)longitud, 0);
+}
+
+static int enviar_info_memory_sticks(int socket_cliente)
+{
+	int resultado = MEM_RESULT_OK;
+	uint32_t cantidad_sticks = 0;
+
+	pthread_mutex_lock(&mutex_memoria);
+	cantidad_sticks = (uint32_t)list_size(memory_sticks);
+	pthread_mutex_unlock(&mutex_memoria);
+
+	send(socket_cliente, &resultado, sizeof(int), 0);
+	send(socket_cliente, &cantidad_sticks, sizeof(uint32_t), 0);
+
+	pthread_mutex_lock(&mutex_memoria);
+
+	for (int i = 0; i < list_size(memory_sticks); i++) {
+		t_memory_stick_conectado *stick = list_get(memory_sticks, i);
+
+		send(socket_cliente, &stick->base_global, sizeof(uint32_t), 0);
+		send(socket_cliente, &stick->tamanio, sizeof(uint32_t), 0);
+		enviar_string_cliente(socket_cliente, stick->ip != NULL ? stick->ip : "127.0.0.1");
+		enviar_string_cliente(socket_cliente, stick->puerto != NULL ? stick->puerto : "0");
+	}
+
+	pthread_mutex_unlock(&mutex_memoria);
+
+	return MEM_RESULT_OK;
+}
+
+bool registrar_memory_stick(int socket_cliente, uint32_t tamanio_stick, const char *ip, const char *puerto)
 {
 	if (tamanio_stick == 0) {
 		log_error(logger, "Memory Stick con tamaño inválido: 0");
+		close(socket_cliente);
+		return false;
+	}
+
+	if (ip == NULL || puerto == NULL) {
+		log_error(logger, "Memory Stick sin IP o puerto de escucha");
 		close(socket_cliente);
 		return false;
 	}
@@ -256,6 +322,17 @@ bool registrar_memory_stick(int socket_cliente, uint32_t tamanio_stick)
 
 	if (stick == NULL) {
 		log_error(logger, "No se pudo reservar memoria para Memory Stick");
+		close(socket_cliente);
+		return false;
+	}
+
+	stick->ip = strdup(ip);
+	stick->puerto = strdup(puerto);
+
+	if (stick->ip == NULL || stick->puerto == NULL) {
+		free(stick->ip);
+		free(stick->puerto);
+		free(stick);
 		close(socket_cliente);
 		return false;
 	}
@@ -808,6 +885,8 @@ void eliminar_memory_stick_por_socket(int socket_stick)
 		if (stick->socket == socket_stick) {
 			list_remove(memory_sticks, i);
 			pthread_mutex_destroy(&stick->mutex_socket);
+			free(stick->ip);
+			free(stick->puerto);
 			free(stick);
 			break;
 		}
@@ -1900,9 +1979,16 @@ void* atender_cliente(void *arg)
 		operacion, OP_HANDSHAKE_CPU, OP_HANDSHAKE_SWAP, OP_HANDSHAKE_SCHEDULER, OP_HANDSHAKE_STICK);
 
 	switch (operacion) {
-	case OP_HANDSHAKE_CPU:
-		log_info(logger, "## CPU Conectada");
+	case OP_HANDSHAKE_CPU: {
+		int id_cpu = 0;
+		if (recv(socket_cliente, &id_cpu, sizeof(id_cpu), MSG_WAITALL) != sizeof(id_cpu)) {
+			log_error(logger, "Error recibiendo ID de CPU");
+			close(socket_cliente);
+			return NULL;
+		}
+		log_info(logger, "## CPU %d Conectada", id_cpu);
 		break;
+	}
 	case OP_HANDSHAKE_SWAP:
 		registrar_swap(socket_cliente);
 		log_info(logger, "## SWAP Conectado");
@@ -1915,11 +2001,16 @@ void* atender_cliente(void *arg)
 		}
 		return NULL;
 	case OP_HANDSHAKE_SCHEDULER:
-		registrar_scheduler(socket_cliente);
-		log_info(logger, "## Kernel Scheduler Conectado - FD del socket: %d", socket_cliente);
-		break;
+    log_info(logger, "## Kernel Scheduler Conectado - FD del socket: %d", socket_cliente);
+    break;
+
+	case OP_HANDSHAKE_SCHEDULER_NOTIF:
+    registrar_scheduler(socket_cliente);
+    return NULL;
 	case OP_HANDSHAKE_STICK: {
 		uint32_t tamanio_stick = 0;
+		char *ip = NULL;
+		char *puerto = NULL;
 
 		if (recv(socket_cliente, &tamanio_stick, sizeof(uint32_t), MSG_WAITALL) <= 0) {
 			log_error(logger, "Error recibiendo tamaño de Memory Stick");
@@ -1927,10 +2018,24 @@ void* atender_cliente(void *arg)
 			return NULL;
 		}
 
-		if (!registrar_memory_stick(socket_cliente, tamanio_stick)) 
-		{
+		if (recibir_string_cliente(socket_cliente, &ip) != 0 ||
+		    recibir_string_cliente(socket_cliente, &puerto) != 0) {
+			log_error(logger, "Error recibiendo IP/puerto de Memory Stick");
+			free(ip);
+			free(puerto);
+			close(socket_cliente);
 			return NULL;
 		}
+
+		if (!registrar_memory_stick(socket_cliente, tamanio_stick, ip, puerto))
+		{
+			free(ip);
+			free(puerto);
+			return NULL;
+		}
+
+		free(ip);
+		free(puerto);
 
 		monitorear_desconexion_memory_stick(socket_cliente);
 
@@ -1988,6 +2093,11 @@ void* atender_cliente(void *arg)
 				// se manda la instruccion
 				send(socket_cliente, instruccion, len, 0);
 			}
+			break;
+		}
+
+		case OP_GET_MEMORY_STICKS: {
+			enviar_info_memory_sticks(socket_cliente);
 			break;
 		}
 

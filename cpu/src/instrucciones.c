@@ -1,11 +1,16 @@
 #include "instrucciones.h"
 #include "registros_cpu.h"
+#include "memoria_sticks_cpu.h"
 #include "memoria_cpu.h"
 #include "mmu_cpu.h"
+
+#include <ctype.h>
 
 static bool es_syscall(const char* opcode);
 static bool obtener_registro(t_registros_cpu* registros, const char* nombre, uint32_t* valor);
 static bool setear_registro(t_registros_cpu* registros, const char* nombre, uint32_t valor);
+static bool argumento_es_numerico(const char* arg);
+static bool resolver_valor_argumento(t_registros_cpu* registros, const char* arg, uint32_t* valor_out);
 
 static t_resultado_instruccion traducir_direccion_mmu(
     uint32_t pid,
@@ -297,7 +302,7 @@ static t_resultado_instruccion ejecutar_mov_in(
     {
         uint8_t valor_8 = 0;
 
-        if (solicitar_lectura_memoria_mock(pid, direccion_fisica, 1, &valor_8) != 0)
+        if (solicitar_lectura_memoria(pid, direccion_fisica, 1, &valor_8) != 0)
         {
             log_error(logger, "No se pudo leer memoria en MOV_IN");
             return RES_ERROR;
@@ -315,7 +320,7 @@ static t_resultado_instruccion ejecutar_mov_in(
     {
         uint32_t valor_32 = 0;
 
-        if (solicitar_lectura_memoria_mock(pid, direccion_fisica, 4, &valor_32) != 0)
+        if (solicitar_lectura_memoria(pid, direccion_fisica, 4, &valor_32) != 0)
         {
             log_error(logger, "No se pudo leer memoria en MOV_IN");
             return RES_ERROR;
@@ -372,7 +377,7 @@ static t_resultado_instruccion ejecutar_mov_out(
     {
         uint8_t valor_8 = (uint8_t)valor_registro;
 
-        if (solicitar_escritura_memoria_mock(pid, direccion_fisica, 1, &valor_8) != 0)
+        if (solicitar_escritura_memoria(pid, direccion_fisica, 1, &valor_8) != 0)
         {
             log_error(logger, "No se pudo escribir memoria en MOV_OUT");
             return RES_ERROR;
@@ -384,7 +389,7 @@ static t_resultado_instruccion ejecutar_mov_out(
     {
         uint32_t valor_32 = valor_registro;
 
-        if (solicitar_escritura_memoria_mock(pid, direccion_fisica, 4, &valor_32) != 0)
+        if (solicitar_escritura_memoria(pid, direccion_fisica, 4, &valor_32) != 0)
         {
             log_error(logger, "No se pudo escribir memoria en MOV_OUT");
             return RES_ERROR;
@@ -449,14 +454,14 @@ static t_resultado_instruccion ejecutar_copy_mem(
         return RES_ERROR;
     }
 
-    if (solicitar_lectura_memoria_mock(pid, direccion_fisica_origen, tamanio, buffer) != 0)
+    if (solicitar_lectura_memoria(pid, direccion_fisica_origen, tamanio, buffer) != 0)
     {
         free(buffer);
         log_error(logger, "No se pudo leer memoria en COPY_MEM");
         return RES_ERROR;
     }
 
-    if (solicitar_escritura_memoria_mock(pid, direccion_fisica_destino, tamanio, buffer) != 0)
+    if (solicitar_escritura_memoria(pid, direccion_fisica_destino, tamanio, buffer) != 0)
     {
         free(buffer);
         log_error(logger, "No se pudo escribir memoria en COPY_MEM");
@@ -491,4 +496,81 @@ static bool obtener_registro(t_registros_cpu* registros, const char* nombre, uin
 static bool setear_registro(t_registros_cpu* registros, const char* nombre, uint32_t valor)
 {
     return registros_setear_valor(registros, nombre, valor);
+}
+
+static bool argumento_es_numerico(const char* arg)
+{
+    if (arg == NULL || arg[0] == '\0') {
+        return false;
+    }
+
+    for (size_t i = 0; arg[i] != '\0'; i++) {
+        if (!isdigit((unsigned char)arg[i])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool resolver_valor_argumento(t_registros_cpu* registros, const char* arg, uint32_t* valor_out)
+{
+    if (valor_out == NULL || arg == NULL || arg[0] == '\0') {
+        return false;
+    }
+
+    if (argumento_es_numerico(arg)) {
+        *valor_out = (uint32_t)strtoul(arg, NULL, 10);
+        return true;
+    }
+
+    return obtener_registro(registros, arg, valor_out);
+}
+
+t_resultado_instruccion preparar_syscall_para_scheduler(
+    uint32_t pid,
+    t_registros_cpu* registros,
+    t_instruccion_decodificada* instruccion
+)
+{
+    if (registros == NULL || instruccion == NULL) {
+        return RES_ERROR;
+    }
+
+    if (strcmp(instruccion->opcode, "STDIN") != 0 &&
+        strcmp(instruccion->opcode, "STDOUT") != 0) {
+        return RES_CONTINUAR;
+    }
+
+    uint32_t direccion_logica = 0;
+    uint32_t tamanio = 0;
+    uint32_t direccion_fisica = 0;
+
+    if (!resolver_valor_argumento(registros, instruccion->arg1, &direccion_logica) ||
+        !resolver_valor_argumento(registros, instruccion->arg2, &tamanio)) {
+        log_error(logger, "Argumentos invalidos en %s: %s %s",
+                  instruccion->opcode, instruccion->arg1, instruccion->arg2);
+        return RES_ERROR;
+    }
+
+    if (tamanio == 0) {
+        log_error(logger, "Tamanio invalido en %s para PID %u", instruccion->opcode, pid);
+        return RES_ERROR;
+    }
+
+    t_resultado_instruccion resultado_mmu = traducir_direccion_mmu(
+        pid,
+        direccion_logica,
+        tamanio,
+        &direccion_fisica
+    );
+
+    if (resultado_mmu != RES_CONTINUAR) {
+        return resultado_mmu;
+    }
+
+    snprintf(instruccion->arg1, sizeof(instruccion->arg1), "%u", direccion_fisica);
+    snprintf(instruccion->arg2, sizeof(instruccion->arg2), "%u", tamanio);
+
+    return RES_CONTINUAR;
 }

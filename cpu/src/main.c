@@ -2,6 +2,7 @@
 #include "instrucciones.h"
 #include "ciclo_instruccion.h"
 #include "mmu_cpu.h"
+#include "memoria_sticks_cpu.h"
 
 // Variables globales
 t_log* logger;
@@ -188,7 +189,17 @@ int conectar_a_kernel_memory(void)
         return -1;
     }
 
-    log_info(logger, "CPU identificada ante Kernel Memory");
+    int id_cpu_num = atoi(config_cpu->id_cpu);
+    resultado = send(socket_kernel_memory, &id_cpu_num, sizeof(int), 0);
+    if (resultado <= 0)
+    {
+        log_error(logger, "Error enviando ID de CPU a Kernel Memory");
+        close(socket_kernel_memory);
+        socket_kernel_memory = -1;
+        return -1;
+    }
+
+    log_info(logger, "CPU identificada ante Kernel Memory: %d", id_cpu_num);
     return 0;
 }
 
@@ -334,6 +345,13 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
             return;
         }
 
+        if (memoria_sticks_actualizar(socket_kernel_memory) != 0)
+        {
+            log_error(logger, "Error actualizando Memory Sticks desde Kernel Memory - PID: %u", pid);
+            enviar_resultado_a_scheduler(OP_CPU_ERROR, pid, pc);
+            continue;
+        }
+
         if (recibir_contexto_de_memoria(pid, registros) != 0)
         {
         log_error(logger, "Error recibiendo contexto desde Kernel Memory - PID: %u", pid);
@@ -348,7 +366,14 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
         t_instruccion_decodificada instruccion;
         memset(&instruccion, 0, sizeof(t_instruccion_decodificada));
 
-        t_resultado_ciclo resultado = ejecutar_ciclo_instruccion(pid, registros, &instruccion, quantum);
+        //t_resultado_ciclo resultado = ejecutar_ciclo_instruccion(pid, registros, &instruccion, quantum);
+        t_resultado_ciclo resultado = ejecutar_ciclo_instruccion(
+            pid,
+            registros,
+            &instruccion,
+            quantum,
+            socket_kernel_scheduler
+        );
 
         if (actualizar_contexto_en_memoria(pid, registros) != 0)
         {       
@@ -361,11 +386,33 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
         }
         else if (resultado == CICLO_SYSCALL)
         {
-            enviar_syscall_a_scheduler(pid, registros->pc, instruccion);
+            t_resultado_instruccion preparacion = preparar_syscall_para_scheduler(
+                pid, registros, &instruccion);
+
+            if (preparacion == RES_SEG_FAULT)
+            {
+                log_error(logger, "SEG_FAULT al preparar syscall %s - PID: %u",
+                          instruccion.opcode, pid);
+                enviar_resultado_a_scheduler(OP_CPU_ERROR, pid, registros->pc);
+            }
+            else if (preparacion != RES_CONTINUAR)
+            {
+                log_error(logger, "Error al preparar syscall %s - PID: %u",
+                          instruccion.opcode, pid);
+                enviar_resultado_a_scheduler(OP_CPU_ERROR, pid, registros->pc);
+            }
+            else
+            {
+                enviar_syscall_a_scheduler(pid, registros->pc, instruccion);
+            }
         }
         else if (resultado == CICLO_QUANTUM_EXCEEDED)
         {
             enviar_resultado_a_scheduler(OP_CPU_QUANTUM_EXCEEDED, pid, registros->pc);
+        }
+        else if (resultado == CICLO_INTERRUPTED)
+        {
+            enviar_resultado_a_scheduler(OP_CPU_INTERRUPTED, pid, registros->pc);
         }
         else if (resultado == CICLO_SEG_FAULT)
         {
@@ -486,6 +533,7 @@ static int enviar_syscall_a_scheduler(uint32_t pid, uint32_t pc, t_instruccion_d
 void liberar_recursos_cpu(void)
 {
     mmu_cpu_limpiar();
+    memoria_sticks_liberar();
 
     if (socket_kernel_scheduler >= 0)
     {
