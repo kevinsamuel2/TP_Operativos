@@ -327,6 +327,11 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
             return;
         }
 
+        if (operacion == OP_CPU_INTERRUPT) {
+        log_info(logger, "Interrupción descartada: CPU no estaba ejecutando un proceso");
+        continue;
+        }
+
         if (operacion != OP_DISPATCH_PROCESS)
         {
             log_error(logger, "Operacion desconocida desde Kernel Scheduler: %d", operacion);

@@ -1,6 +1,15 @@
+#define _POSIX_C_SOURCE 199309L
 #include "ciclo_instruccion.h"
 #include <errno.h>
 #include <sys/socket.h>
+#include <time.h>
+
+static uint64_t tiempo_actual_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ((uint64_t)ts.tv_sec * 1000ULL) + ((uint64_t)ts.tv_nsec / 1000000ULL);
+}
+
 
 static int chequear_interrupcion_cpu(int socket_kernel_scheduler) {
     int operacion = 0;
@@ -47,7 +56,7 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(
         return CICLO_ERROR;
     }
 
-    uint32_t instrucciones_ejecutadas = 0;
+    uint64_t inicio_quantum_ms = tiempo_actual_ms();
 
     while (1)
     {
@@ -91,8 +100,6 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(
             registros->pc++;
         }
 
-        instrucciones_ejecutadas++;
-
         if (resultado == RES_FIN_PROCESO)
         {
             return CICLO_FIN_PROCESO;
@@ -113,7 +120,7 @@ t_resultado_ciclo ejecutar_ciclo_instruccion(
             return CICLO_ERROR;
         }
 
-        if (quantum > 0 && instrucciones_ejecutadas >= quantum)
+        if (quantum > 0 && tiempo_actual_ms() - inicio_quantum_ms >= quantum)
         {
             log_info(logger, "## Interrupción recibida");
             return CICLO_QUANTUM_EXCEEDED;

@@ -65,6 +65,7 @@ pthread_mutex_t mutex_cola_block;
 pthread_mutex_t mutex_cola_susp_block;
 pthread_mutex_t mutex_cola_susp_ready;
 pthread_mutex_t mutex_cola_ready;
+pthread_mutex_t mutex_desuspension = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t mutex_cola_new;
 pthread_mutex_t mutex_cola_ready_fifo;
 pthread_mutex_t mutex_cola_ready_rr;
@@ -449,7 +450,6 @@ static void inicializar_colas_y_mutex() {
 static void iniciar_planificadores(void) {
     pthread_t hilo_largo_plazo;
     pthread_t hilo_corto_plazo;
-    pthread_t hilo_aging;
 
     if (pthread_create(&hilo_largo_plazo, NULL, hilo_planificador_largo_plazo, NULL) != 0) {
         log_error(logger, "No se pudo crear el hilo de planificacion de largo plazo");
@@ -463,18 +463,10 @@ static void iniciar_planificadores(void) {
         exit(EXIT_FAILURE);
     }
 
-    if (config_kernel->planification_algorithm == PLAN_CMN &&
-        pthread_create(&hilo_aging, NULL, hilo_aging_cmn, NULL) != 0) {
-        log_error(logger, "No se pudo crear el hilo de aging CMN");
-        liberar_recursos();
-        exit(EXIT_FAILURE);
-    }
 
     pthread_detach(hilo_largo_plazo);
     pthread_detach(hilo_corto_plazo);
-    if (config_kernel->planification_algorithm == PLAN_CMN) {
-        pthread_detach(hilo_aging);
-    }
+
     lista_mutex_kernel = list_create();
     pthread_mutex_init(&mutex_lista_mutex_kernel, NULL);
 }
@@ -2906,6 +2898,14 @@ static void manejar_mutex_unlock(t_pcb* pcb, const char* nombre_mutex) {
     if (!queue_is_empty(mutex->cola_bloqueados)) {
         t_pcb* pcb_desbloqueado = queue_pop(mutex->cola_bloqueados);
 
+        t_pcb* pcb_propietario = buscar_pcb_por_pid(mutex->pid_duenio);
+
+    if (pcb_propietario != NULL &&
+        pcb_propietario->prioridad != pcb_propietario->prioridad_original) {
+
+        registrar_cambio_prioridad(pcb_propietario, pcb_propietario->prioridad_original);
+    }
+
         mutex->tomado = true;
         mutex->pid_duenio = pcb_desbloqueado->pid;
 
@@ -3251,44 +3251,52 @@ static void* hilo_suspension_timeout(void* arg) {
 
 // Función para intentar desuspender procesos
 void intentar_desuspender_procesos() {
+    pthread_mutex_lock(&mutex_desuspension);
+
     t_list* procesos_a_desuspender = list_create();
 
-    // Juntar procesos de susp_block y susp_ready
-    pthread_mutex_lock(&mutex_cola_susp_block);
-    list_add_all(procesos_a_desuspender, cola_susp_block);
-    pthread_mutex_unlock(&mutex_cola_susp_block);
+    if (procesos_a_desuspender == NULL) {
+        pthread_mutex_unlock(&mutex_desuspension);
+        return;
+    }
 
     pthread_mutex_lock(&mutex_cola_susp_ready);
     list_add_all(procesos_a_desuspender, cola_susp_ready);
     pthread_mutex_unlock(&mutex_cola_susp_ready);
 
-    // Ordenar por prioridad (mayor primero), desempate por tiempo_suspendido (mayor tiempo primero)
     list_sort(procesos_a_desuspender, (void*)comparar_prioridad_tiempo);
 
-    // Iterar y desuspender si hay espacio
     for (int i = 0; i < list_size(procesos_a_desuspender); i++) {
         t_pcb* pcb = list_get(procesos_a_desuspender, i);
-        if (consultar_espacio_memoria(pcb)) {
-            estado_proceso estado_anterior = pcb->estado;
 
-            if (pcb->estado == SUSP_BLOCK) {
-                pthread_mutex_lock(&mutex_cola_susp_block);
-                list_remove_element(cola_susp_block, pcb);
-                pthread_mutex_unlock(&mutex_cola_susp_block);
-            } else if (pcb->estado == SUSP_READY) {
-                pthread_mutex_lock(&mutex_cola_susp_ready);
-                list_remove_element(cola_susp_ready, pcb);
-                pthread_mutex_unlock(&mutex_cola_susp_ready);
-            }
+        if (pcb == NULL) {
+            continue;
+        }
+
+        if (pcb->estado != SUSP_READY) {
+            continue;
+        }
+
+        int resultado = desuspender_proceso_en_memoria(pcb->pid);
+
+        if (resultado == MEM_RESULT_OK) {
+            pthread_mutex_lock(&mutex_cola_susp_ready);
+            list_remove_element(cola_susp_ready, pcb);
+            pthread_mutex_unlock(&mutex_cola_susp_ready);
 
             encolar_en_ready_por_algoritmo(pcb);
 
-            log_info(logger, "## (%u) Pasa del estado %s al estado READY",
-                     pcb->pid, estado_para_log(estado_anterior));
+            log_info(logger, "## (%u) Pasa del estado SUSP. READY al estado READY", pcb->pid);
+
+        } else if (resultado != MEM_RESULT_SIN_ESPACIO) {
+            log_error(logger, "## (%u) Error al consultar espacio en memoria (resultado: %d)",
+                      pcb->pid, resultado);
         }
     }
 
     list_destroy(procesos_a_desuspender);
+
+    pthread_mutex_unlock(&mutex_desuspension);
 }
 
 // Función de comparación para ordenar: mayor prioridad primero, desempate mayor tiempo_suspendido
