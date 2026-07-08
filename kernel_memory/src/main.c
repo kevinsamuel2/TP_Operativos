@@ -1005,6 +1005,22 @@ int leer_bloque_de_swap(int numero_bloque, void* buffer_destino)
         return SWAP_RESULT_ERROR;
     }
 
+    int resultado = SWAP_RESULT_ERROR;
+
+    if (recv(socket_swap, &resultado, sizeof(int), MSG_WAITALL) <= 0)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        log_error(logger, "Error recibiendo resultado de lectura desde SWAP");
+        return SWAP_RESULT_ERROR;
+    }
+
+    if (resultado != SWAP_RESULT_OK)
+    {
+        pthread_mutex_unlock(&mutex_swap);
+        log_error(logger, "SWAP respondió error al leer bloque %d", numero_bloque);
+        return SWAP_RESULT_ERROR;
+    }
+
     if (recv(socket_swap, buffer_destino, swap_block_size, MSG_WAITALL) <= 0)
     {
         pthread_mutex_unlock(&mutex_swap);
@@ -2188,21 +2204,25 @@ void* atender_cliente(void *arg)
 
 			break;
 		}case OP_DESUSPEND_PROCESS: {
-			int pid;
+		int pid;
 
-			if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) break;
-
-			int resultado = preparar_desuspension_proceso(pid);
-
-			send(socket_cliente, &resultado, sizeof(int), 0);
-
-			if (resultado == MEM_RESULT_OK) {
-				log_info(logger, "## PID: %d - Des-suspensión preparada correctamente", pid);
-			} else {
-				log_error(logger, "## PID: %d - Error preparando des-suspensión. Resultado: %d", pid, resultado);
-			}
-
+		if (recv(socket_cliente, &pid, sizeof(int), MSG_WAITALL) <= 0) {
 			break;
+		}
+
+		int resultado = preparar_desuspension_proceso(pid);
+
+		send(socket_cliente, &resultado, sizeof(int), 0);
+
+		if (resultado == MEM_RESULT_OK) {
+			log_info(logger, "## PID: %d - Des-suspensión preparada correctamente", pid);
+		} else if (resultado == MEM_RESULT_SIN_ESPACIO) {
+			log_info(logger, "## PID: %d - No hay espacio para des-suspender", pid);
+		} else {
+			log_error(logger, "## PID: %d - Error preparando des-suspensión. Resultado: %d", pid, resultado);
+		}
+
+		break;
 		}case OP_READ_MEMORY_MOCK: {
             int pid;
             int direccion_fisica;
