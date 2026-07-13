@@ -74,7 +74,6 @@ pthread_mutex_t mutex_cola_exec;
 
 sem_t sem_procesos_new;
 sem_t sem_procesos_ready;
-sem_t sem_grado_multiprogramacion;
 typedef struct {
     t_pcb* pcb;
     uint32_t tiempo_ms;
@@ -443,7 +442,6 @@ static void inicializar_colas_y_mutex() {
     pthread_cond_init(&cond_desalojos_compactacion, NULL);
     sem_init(&sem_procesos_new, 0, 0);
     sem_init(&sem_procesos_ready, 0, 0);
-    sem_init(&sem_grado_multiprogramacion, 0, config_kernel->grado_multiprogramacion);
     //sem_init(&sem_cpu_conectada, 0, 0);
     sem_init(&sem_cpus_libres, 0, 0);
 }
@@ -592,16 +590,15 @@ void encolar_en_new(t_pcb* pcb) {
 static void* hilo_planificador_largo_plazo(void* arg) {
     (void)arg;
 
+    // NEW → READY sin límite (enunciado: procesos inician sin memoria asignada).
     while (1) {
         sem_wait(&sem_procesos_new);
-        sem_wait(&sem_grado_multiprogramacion);
 
         pthread_mutex_lock(&mutex_cola_new);
         t_pcb* pcb = queue_pop(cola_new);
         pthread_mutex_unlock(&mutex_cola_new);
 
         if (pcb == NULL) {
-            sem_post(&sem_grado_multiprogramacion);
             continue;
         }
 
@@ -674,7 +671,6 @@ static void manejar_fin_rafaga(t_pcb* pcb, bool bloqueo, bool finalizo) {
         log_info(logger, "## (%u) Pasa del estado EXEC al estado EXIT", pcb->pid);
         pcb->estado = EXIT;
         log_info(logger, "## (%u) finalizó su ejecución con motivo de FIN_DE_EJECUCION", pcb->pid);
-        sem_post(&sem_grado_multiprogramacion);
         intentar_desuspender_procesos();
         free(pcb);
         return;
@@ -957,9 +953,6 @@ static int cargar_configuracion(char* config_path) {
         ? config_get_int_value(config, "RR_QUANTUM")
         : (config_has_property(config, "RR_QUANTUM_MS") ? config_get_int_value(config, "RR_QUANTUM_MS")
                                                         : 1500);
-    int grado_multiprogramacion = config_has_property(config, "GRADO_MULTIPROGRAMACION")
-        ? config_get_int_value(config, "GRADO_MULTIPROGRAMACION")
-        : 2;
 
     if (log_level == NULL || ip_memoria == NULL || puerto_memoria == NULL ||
         puerto_escucha == NULL || planification_algorithm == NULL) {
@@ -978,8 +971,6 @@ static int cargar_configuracion(char* config_path) {
     config_kernel->rr_quantum = rr_quantum > 0 ? (uint32_t)rr_quantum : 1500;
     config_kernel->queue_preemption =
         queue_preemption != NULL && strcmp(queue_preemption, "TRUE") == 0;
-    config_kernel->grado_multiprogramacion =
-        grado_multiprogramacion > 0 ? (uint32_t)grado_multiprogramacion : 2;
     config_kernel->algoritmos_por_cola = NULL;
     config_kernel->cantidad_colas = 0;
 
@@ -3024,7 +3015,6 @@ static void liberar_recursos(void) {
 
     sem_destroy(&sem_procesos_new);
     sem_destroy(&sem_procesos_ready);
-    sem_destroy(&sem_grado_multiprogramacion);
     //sem_destroy(&sem_cpu_conectada);
     sem_destroy(&sem_cpus_libres);
 }
@@ -3240,7 +3230,6 @@ static void* hilo_suspension_timeout(void* arg) {
         list_add(cola_susp_block, pcb);
         pthread_mutex_unlock(&mutex_cola_susp_block);
 
-        sem_post(&sem_grado_multiprogramacion);
         log_info(logger, "## (%u) Pasa del estado BLOCK al estado SUSP. BLOCK", pcb->pid);
     } else {
         pthread_mutex_unlock(&mutex_cola_block);
