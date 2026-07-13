@@ -119,11 +119,11 @@ static void* hilo_planificador_corto_plazo(void* arg);
 static t_pcb* obtener_siguiente_ready(void);
 static void despachar_a_exec(t_pcb* pcb);
 static void quitar_de_exec(t_pcb* pcb);
-static void manejar_fin_rafaga(t_pcb* pcb, bool bloqueo, bool finalizo);
+static void manejar_fin_rafaga(t_pcb* pcb, bool bloqueo, bool finalizo,bool seg_fault);
 //static int enviar_proceso_a_cpu(t_pcb* pcb);
 //static int recibir_respuesta_cpu(t_pcb* pcb, bool* bloqueo, bool* finalizo, bool* quantum);
 static int enviar_proceso_a_cpu(t_cpu_conectada* cpu, t_pcb* pcb);
-static int recibir_respuesta_cpu(t_cpu_conectada* cpu, t_pcb* pcb,bool* bloqueo, bool* finalizo, bool* quantum, bool* desalojado_por_compactacion);
+static int recibir_respuesta_cpu(t_cpu_conectada* cpu, t_pcb* pcb,bool* bloqueo, bool* finalizo, bool* quantum, bool* desalojado_por_compactacion, bool* seg_fault);
 static void marcar_cpu_libre(t_cpu_conectada* cpu);
 static void marcar_cpu_desconectada(t_cpu_conectada* cpu);
 static void* hilo_cpu_dispatch(void* arg);
@@ -172,6 +172,7 @@ static void registrar_cambio_prioridad(t_pcb* pcb, uint32_t prioridad_anterior);
 //static bool hay_proceso_mayor_prioridad_ready(t_pcb* pcb_en_exec);
 static void* hilo_aging_cmn(void* arg);
 static int solicitar_compactacion_memoria(void);
+static int finalizar_proceso_en_memoria(uint32_t pid);
 
 static void activar_compactacion(void);
 static void finalizar_compactacion(void);
@@ -660,7 +661,7 @@ static void quitar_de_exec(t_pcb* pcb) {
     pthread_mutex_unlock(&mutex_cola_exec);
 }
 
-static void manejar_fin_rafaga(t_pcb* pcb, bool bloqueo, bool finalizo) {
+/*static void manejar_fin_rafaga(t_pcb* pcb, bool bloqueo, bool finalizo,bool seg_fault) {
     if (pcb == NULL) {
         return;
     }
@@ -684,6 +685,77 @@ static void manejar_fin_rafaga(t_pcb* pcb, bool bloqueo, bool finalizo) {
 
     encolar_en_ready_por_algoritmo(pcb);
     log_info(logger, "## (%u) Pasa del estado EXEC al estado READY", pcb->pid);
+}*/
+
+static void manejar_fin_rafaga(
+	t_pcb* pcb,
+	bool bloqueo,
+	bool finalizo,
+	bool seg_fault)
+{
+	if (pcb == NULL) {
+		return;
+	}
+
+	quitar_de_exec(pcb);
+
+	if (finalizo) {
+		uint32_t pid = pcb->pid;
+
+		log_info(
+			logger,
+			"## (%u) Pasa del estado EXEC al estado EXIT",
+			pid
+		);
+
+		pcb->estado = EXIT;
+
+		int resultado_memoria =
+			finalizar_proceso_en_memoria(pid);
+
+		if (resultado_memoria == MEM_RESULT_OK) {
+			intentar_desuspender_procesos();
+		} else {
+			log_error(
+				logger,
+				"No se pudo finalizar el PID %u en Kernel Memory",
+				pid
+			);
+		}
+
+		const char *motivo = seg_fault
+			? "SEG_FAULT"
+			: "FIN_DE_EJECUCION";
+
+		log_info(
+			logger,
+			"## (%u) finalizó su ejecución con motivo de %s",
+			pid,
+			motivo
+		);
+
+		free(pcb);
+		return;
+	}
+
+	if (bloqueo) {
+		log_info(
+			logger,
+			"## (%u) Pasa del estado EXEC al estado BLOCK",
+			pcb->pid
+		);
+
+		bloquear_proceso(pcb);
+		return;
+	}
+
+	encolar_en_ready_por_algoritmo(pcb);
+
+	log_info(
+		logger,
+		"## (%u) Pasa del estado EXEC al estado READY",
+		pcb->pid
+	);
 }
 
 /*static void* hilo_planificador_corto_plazo(void* arg) {
@@ -1242,6 +1314,20 @@ static int enviar_operacion_memoria_pid(int operacion, uint32_t pid, int* result
     return ok ? 0 : -1;
 }
 
+static int finalizar_proceso_en_memoria(uint32_t pid)
+{
+	int resultado = MEM_RESULT_ERROR;
+
+	if (enviar_operacion_memoria_pid(
+			OP_FINALIZE_PROCESS,
+			pid,
+			&resultado) != 0) {
+		return MEM_RESULT_ERROR;
+	}
+
+	return resultado;
+}
+
 static int leer_memoria_desde_km(uint32_t pid, uint32_t direccion_fisica, uint32_t tamanio, void* buffer) {
     if (socket_kernel_memory < 0 || buffer == NULL || tamanio == 0) {
         return MEM_RESULT_ERROR;
@@ -1784,8 +1870,9 @@ static void* hilo_cpu_dispatch(void* arg) {
         bool finalizo = false;
         bool quantum = false;
         bool desalojado_por_compactacion = false;
+        bool seg_fault = false;
 
-        if (recibir_respuesta_cpu(cpu, pcb, &bloqueo, &finalizo, &quantum, &desalojado_por_compactacion) != 0) {
+        if (recibir_respuesta_cpu(cpu, pcb, &bloqueo, &finalizo, &quantum, &desalojado_por_compactacion, &seg_fault) != 0) {
             log_error(logger, "CPU %d se desconectó o falló ejecutando PID %u",
                       cpu->id_cpu, pcb->pid);
 
@@ -1809,7 +1896,7 @@ static void* hilo_cpu_dispatch(void* arg) {
             continue;
         }
         if (finalizo) {
-            manejar_fin_rafaga(pcb, false, true);
+            manejar_fin_rafaga(pcb, false, true,seg_fault);
             marcar_cpu_libre(cpu);
             continue;
         }
@@ -2060,8 +2147,8 @@ static char* recibir_string_de_cpu(int socket_cpu) {
     log_error(logger, "Operacion desconocida recibida desde CPU: %d", operacion);
     return -1;
 }*/
-static int recibir_respuesta_cpu(t_cpu_conectada* cpu, t_pcb* pcb, bool* bloqueo, bool* finalizo, bool* quantum, bool* desalojado_por_compactacion) {
-    if (cpu == NULL || pcb == NULL || bloqueo == NULL || finalizo == NULL || quantum == NULL || desalojado_por_compactacion == NULL) {
+static int recibir_respuesta_cpu(t_cpu_conectada* cpu, t_pcb* pcb, bool* bloqueo, bool* finalizo, bool* quantum, bool* desalojado_por_compactacion, bool* seg_fault) {
+    if (cpu == NULL || pcb == NULL || bloqueo == NULL || finalizo == NULL || quantum == NULL || desalojado_por_compactacion == NULL || seg_fault == NULL) {
         return -1;
     }
 
@@ -2069,6 +2156,7 @@ static int recibir_respuesta_cpu(t_cpu_conectada* cpu, t_pcb* pcb, bool* bloqueo
     *finalizo = false;
     *quantum = false;
     *desalojado_por_compactacion = false;
+    *seg_fault = false;
 
     pthread_mutex_lock(&cpu->mutex);
     int socket_cpu = cpu->socket;
@@ -2106,12 +2194,14 @@ static int recibir_respuesta_cpu(t_cpu_conectada* cpu, t_pcb* pcb, bool* bloqueo
     if (operacion == OP_CPU_FINISHED) {
         *finalizo = true;
         *bloqueo = false;
+        *seg_fault = false;
         return 0;
     }
 
     if (operacion == OP_CPU_ERROR) {
         *finalizo = true;
         *bloqueo = false;
+        *seg_fault = true;
         return 0;
     }
 
