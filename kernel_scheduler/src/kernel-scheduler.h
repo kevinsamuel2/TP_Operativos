@@ -74,7 +74,6 @@ typedef struct {
     uint32_t cantidad_colas;
     uint32_t rr_quantum;
     bool queue_preemption;
-    uint32_t grado_multiprogramacion;
 } t_config_kernel;
 
 // Variables globales para colas y mutex
@@ -98,7 +97,6 @@ extern pthread_mutex_t mutex_cola_exec;
 
 extern sem_t sem_procesos_new;
 extern sem_t sem_procesos_ready;
-extern sem_t sem_grado_multiprogramacion;
 // Planificación: admisión a NEW (largo plazo consume esta cola)
 void encolar_en_new(t_pcb* pcb);
 

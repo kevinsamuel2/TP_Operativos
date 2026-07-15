@@ -38,6 +38,12 @@ pthread_cond_t cond_kernel_memory = PTHREAD_COND_INITIALIZER;
 volatile int kernel_memory_conectado = 0;
 pthread_t thread_kernel_memory_global = 0;
 
+volatile sig_atomic_t senial_recibida = 0;
+
+pthread_mutex_t mutex_hilos_cpu = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t cond_hilos_cpu = PTHREAD_COND_INITIALIZER;
+unsigned int hilos_cpu_activos = 0;
+
 void report_error(const char *mensaje)
 {
     if (logger != NULL) {
@@ -51,9 +57,7 @@ void report_error(const char *mensaje)
 
 void manejador_senial(int sig)
 {
-    if (logger != NULL) {
-        log_info(logger, "[STICK] Señal %d recibida. Iniciando shutdown...", sig);
-    }
+    senial_recibida = sig;
     debe_salir = 1;
 }
 
@@ -200,12 +204,36 @@ int recibir_todo(int socket, void *buffer, size_t tamanio)
     size_t recibido_total = 0;
 
     while (recibido_total < tamanio) {
-        ssize_t recibido = recv(socket, (char *)buffer + recibido_total, tamanio - recibido_total, 0);
-        if (recibido <= 0) {
+        ssize_t recibido = recv(
+            socket,
+            (char *)buffer + recibido_total,
+            tamanio - recibido_total,
+            0
+        );
+
+        if (recibido < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (debe_salir) {
+                    return -1;
+                }
+
+                continue;
+            }
+
             return -1;
         }
+
+        if (recibido == 0) {
+            return -1;
+        }
+
         recibido_total += (size_t)recibido;
     }
+
     return 0;
 }
 
@@ -330,7 +358,7 @@ int atender_lectura(int socket)
 
 int atender_operaciones_memoria(int socket, const char *origen)
 {
-    while (1) {
+    while (!debe_salir) {
         uint32_t operacion = 0;
         if (recibir_todo(socket, &operacion, sizeof(operacion)) != 0) {
             break;
@@ -367,51 +395,147 @@ void *atender_kernel_memory(void *arg)
     
     close(socket_kernel_memory);
     socket_kernel_memory = -1;
-    log_error(logger, "[STICK] Desconexión de Kernel Memory detectada");
+    if (debe_salir) {
+        log_info(
+            logger,
+            "[STICK] Conexión con Kernel Memory cerrada durante el shutdown"
+        );
+    } else {
+        log_error(
+            logger,
+            "[STICK] Desconexión inesperada de Kernel Memory detectada"
+        );
+    }
     return NULL;
 }
+static void registrar_hilo_cpu(void)
+{
+    pthread_mutex_lock(&mutex_hilos_cpu);
+    hilos_cpu_activos++;
+    pthread_mutex_unlock(&mutex_hilos_cpu);
+}
 
+static void finalizar_hilo_cpu(void)
+{
+    pthread_mutex_lock(&mutex_hilos_cpu);
+
+    if (hilos_cpu_activos > 0) {
+        hilos_cpu_activos--;
+    }
+
+    if (hilos_cpu_activos == 0) {
+        pthread_cond_broadcast(&cond_hilos_cpu);
+    }
+
+    pthread_mutex_unlock(&mutex_hilos_cpu);
+}
+
+static void esperar_hilos_cpu(void)
+{
+    pthread_mutex_lock(&mutex_hilos_cpu);
+
+    while (hilos_cpu_activos > 0) {
+        pthread_cond_wait(&cond_hilos_cpu, &mutex_hilos_cpu);
+    }
+
+    pthread_mutex_unlock(&mutex_hilos_cpu);
+}
 void *atender_cpu(void *arg)
 {
+    int cliente_fd = -1;
+    int32_t cpu_id = -1;
+
     if (arg == NULL) {
+        finalizar_hilo_cpu();
         return NULL;
     }
 
-    int cliente_fd = *((int *)arg);
+    cliente_fd = *((int *)arg);
     free(arg);
 
-    int32_t cpu_id = 0;
-    ssize_t recibido = recv(cliente_fd, &cpu_id, sizeof(cpu_id), MSG_WAITALL);
-    
+    ssize_t recibido = recv(
+        cliente_fd,
+        &cpu_id,
+        sizeof(cpu_id),
+        MSG_WAITALL
+    );
+
     if (recibido < 0) {
-        log_error(logger, "[STICK] Error en recv() durante handshake CPU: %s", strerror(errno));
-        close(cliente_fd);
-        return NULL;
+        if (!debe_salir) {
+            log_error(
+                logger,
+                "[STICK] Error en recv() durante handshake CPU: %s",
+                strerror(errno)
+            );
+        }
+
+        goto fin;
     }
-    
+
     if (recibido == 0) {
-        log_error(logger, "[STICK] Cliente CPU cerró conexión antes de enviar handshake");
-        close(cliente_fd);
-        return NULL;
+        if (!debe_salir) {
+            log_error(
+                logger,
+                "[STICK] Cliente CPU cerró conexión antes de enviar handshake"
+            );
+        }
+
+        goto fin;
     }
-    
+
     if (recibido != sizeof(cpu_id)) {
-        log_error(logger, "[STICK] Handshake CPU incompleto: recibió %ld bytes, esperaba %zu", 
-                  recibido, sizeof(cpu_id));
-        close(cliente_fd);
-        return NULL;
+        log_error(
+            logger,
+            "[STICK] Handshake CPU incompleto: recibió %ld bytes, esperaba %zu",
+            recibido,
+            sizeof(cpu_id)
+        );
+
+        goto fin;
     }
 
     if (cpu_id < 0) {
-        log_error(logger, "[STICK] CPU ID inválido (negativo): %d", cpu_id);
-        close(cliente_fd);
-        return NULL;
+        log_error(
+            logger,
+            "[STICK] CPU ID inválido (negativo): %d",
+            cpu_id
+        );
+
+        goto fin;
+    }
+
+    
+    struct timeval timeout;
+    timeout.tv_sec = 1;
+    timeout.tv_usec = 0;
+
+    if (setsockopt(
+            cliente_fd,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            &timeout,
+            sizeof(timeout)
+        ) != 0) {
+        log_warning(
+            logger,
+            "[STICK] No se pudo configurar timeout para CPU %d: %s",
+            cpu_id,
+            strerror(errno)
+        );
     }
 
     log_info(logger, "## CPU %d Conectada", cpu_id);
+
     atender_operaciones_memoria(cliente_fd, "CPU");
+
     log_info(logger, "[STICK] CPU %d desconectada", cpu_id);
-    close(cliente_fd);
+
+fin:
+    if (cliente_fd >= 0) {
+        close(cliente_fd);
+    }
+
+    finalizar_hilo_cpu();
     return NULL;
 }
 
@@ -466,12 +590,19 @@ void iniciar_servidor_cpu(void)
 
         *ptr_fd = cliente_fd;
         pthread_t thread;
+
+        registrar_hilo_cpu();
+
         if (pthread_create(&thread, NULL, atender_cpu, ptr_fd) != 0) {
             log_error(logger, "[STICK] Error creando hilo para CPU");
+
+            finalizar_hilo_cpu();
+
             close(cliente_fd);
             free(ptr_fd);
             continue;
         }
+
         pthread_detach(thread);
     }
 
@@ -528,13 +659,34 @@ int main(int argc, char *argv[])
     log_info(logger, "[STICK] Thread de Kernel Memory iniciado");
     
     iniciar_servidor_cpu();
+
+    if (senial_recibida != 0) {
+        log_info(
+            logger,
+            "[STICK] Señal %d recibida. Esperando finalización de hilos...",
+            senial_recibida
+        );
+    }
+
     
-    // Esperar a que el thread de Kernel Memory termine
+    if (socket_kernel_memory >= 0) {
+        shutdown(socket_kernel_memory, SHUT_RDWR);
+    }
+
+   
+    esperar_hilos_cpu();
+
+   
     if (thread_kernel_memory_global != 0) {
         pthread_join(thread_kernel_memory_global, NULL);
     }
-    
+
+    log_info(
+        logger,
+        "[STICK] ========== FINALIZACIÓN ORDENADA =========="
+    );
+
     liberar_recursos();
-    log_info(logger, "[STICK] ========== FINALIZACIÓN ORDENADA ==========");
+
     return EXIT_SUCCESS;
 }

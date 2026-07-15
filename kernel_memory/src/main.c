@@ -52,6 +52,7 @@ void liberar_bloques_swap(t_list *bloques);
 int calcular_bloques_necesarios(uint32_t tamanio_segmento);
 int leer_memoria(int pid, uint32_t dir_fisica, uint32_t tamanio, void *buffer_destino);
 int escribir_memoria(int pid, uint32_t dir_fisica, uint32_t tamanio, void *buffer_origen);
+int finalizar_proceso_memoria(int pid);
 
 
 
@@ -137,12 +138,12 @@ void liberar_rangos_sticks(t_list *rangos);
 t_list* cargar_instrucciones_desde_archivo(const char *ruta_archivo) {
 	t_list *instrucciones = list_create();
 	FILE *archivo = fopen(ruta_archivo, "r");
-	
+
 	if (archivo == NULL) {
 		log_error(logger, "No se pudo abrir el archivo de instrucciones: %s", ruta_archivo);
 		return instrucciones;
 	}
-	
+
 	char linea[256];
 	while (fgets(linea, sizeof(linea), archivo) != NULL) {
 		// esto es para eliminar el salto de linea y lineas vacías para evitar errores
@@ -736,11 +737,79 @@ void crear_proceso(int pid, const char *path_instrucciones) {
 	char *scripts_basepath = config_get_string_value(config, "SCRIPTS_BASEPATH");
 	char ruta_completa[512];
 	snprintf(ruta_completa, sizeof(ruta_completa), "%s/%s", scripts_basepath, path_instrucciones);
-	
+
 	nuevo_proceso->instrucciones = cargar_instrucciones_desde_archivo(ruta_completa);
-	
+
 	list_add(procesos_lista, nuevo_proceso);
 	log_info(logger, "## PID: %d - Proceso Creado", pid);
+}
+
+int finalizar_proceso_memoria(int pid)
+{
+	pthread_mutex_lock(&mutex_memoria);
+
+	int indice_proceso = -1;
+	t_proceso *proceso = NULL;
+
+	for (int i = 0; i < list_size(procesos_lista); i++) {
+		t_proceso *actual = list_get(procesos_lista, i);
+
+		if (actual->pid == pid) {
+			indice_proceso = i;
+			proceso = actual;
+			break;
+		}
+	}
+
+	if (proceso == NULL) {
+		pthread_mutex_unlock(&mutex_memoria);
+
+		log_error(logger,
+				  "No se pudo finalizar el PID %d: proceso inexistente",
+				  pid);
+
+		return MEM_RESULT_ERROR;
+	}
+
+
+	list_remove(procesos_lista, indice_proceso);
+
+
+	while (list_size(proceso->tabla_segmentos) > 0) {
+		t_segmento *segmento =
+			list_remove(proceso->tabla_segmentos, 0);
+
+		agregar_hueco_libre(segmento->base, segmento->limite);
+		free(segmento);
+	}
+
+
+	while (list_size(proceso->segmentos_suspendidos) > 0) {
+		t_segmento_suspendido *segmento_suspendido =
+			list_remove(proceso->segmentos_suspendidos, 0);
+
+		destruir_segmento_suspendido(segmento_suspendido);
+	}
+
+
+	while (list_size(proceso->instrucciones) > 0) {
+		char *instruccion =
+			list_remove(proceso->instrucciones, 0);
+
+		free(instruccion);
+	}
+
+	list_destroy(proceso->tabla_segmentos);
+	list_destroy(proceso->segmentos_suspendidos);
+	list_destroy(proceso->instrucciones);
+
+	free(proceso);
+
+	pthread_mutex_unlock(&mutex_memoria);
+
+	log_info(logger, "## PID: %d - Proceso Finalizado", pid);
+
+	return MEM_RESULT_OK;
 }
 
 char* obtener_instruccion(int pid, int pc) {
@@ -748,11 +817,11 @@ char* obtener_instruccion(int pid, int pc) {
 	if (proceso == NULL) {
 		return NULL;
 	}
-	
+
 	if (pc < 0 || pc >= list_size(proceso->instrucciones)) {
 		return NULL;
 	}
-	
+
 	char *instruccion = (char*)list_get(proceso->instrucciones, pc);
 	log_info(logger, "## PID: %d - Obtener instrucción: %d - Instrucción: %s", pid, pc, instruccion);
 	return instruccion;
@@ -1697,8 +1766,8 @@ t_list* mapear_direccion_a_sticks(uint32_t dir_fisica, uint32_t tamanio)
         }
 
         // Calcular cuánto podemos transferir en este stick
-        uint32_t tamanio_a_transferir = (tamanio_restante < tamanio_disponible) 
-            ? tamanio_restante 
+        uint32_t tamanio_a_transferir = (tamanio_restante < tamanio_disponible)
+            ? tamanio_restante
             : tamanio_disponible;
 
         t_rango_stick *rango = malloc(sizeof(t_rango_stick));
@@ -1745,11 +1814,11 @@ int leer_desde_sticks(t_list *rangos, void *buffer_destino, uint32_t tamanio_tot
             log_error(logger, "Socket del Memory Stick no válido");
             return MEM_RESULT_ERROR;
         }
-        
+
         pthread_mutex_lock(&rango->stick->mutex_socket);
 
         uint32_t  operacion = STICK_OP_LECTURA;
-        
+
         if (send(rango->stick->socket, &operacion, sizeof(uint32_t), 0) <= 0) {
             pthread_mutex_unlock(&rango->stick->mutex_socket);
             log_error(logger, "Error enviando STICK_OP_LECTURA al Memory Stick");
@@ -1802,7 +1871,7 @@ int leer_desde_sticks(t_list *rangos, void *buffer_destino, uint32_t tamanio_tot
 
         // Recibir los datos leídos
         void *buffer_parcial = (char*)buffer_destino + pos_buffer;
-        
+
         if (recv(rango->stick->socket, buffer_parcial, rango->tamanio_a_transferir, MSG_WAITALL) <= 0) {
             pthread_mutex_unlock(&rango->stick->mutex_socket);
             log_error(logger, "Error recibiendo datos del Memory Stick");
@@ -1932,7 +2001,7 @@ int leer_memoria(int pid, uint32_t dir_fisica, uint32_t tamanio, void *buffer_de
     liberar_rangos_sticks(rangos);
 
     if (resultado == MEM_RESULT_OK) {
-        log_info(logger, "## PID: %d - Lectura - Dir. Física: %u - Tamaño: %u", 
+        log_info(logger, "## PID: %d - Lectura - Dir. Física: %u - Tamaño: %u",
             pid, dir_fisica, tamanio);
     } else {
         log_error(logger, "## PID: %d - Error en lectura - Dir. Física: %u", pid, dir_fisica);
@@ -1969,7 +2038,7 @@ int escribir_memoria(int pid, uint32_t dir_fisica, uint32_t tamanio, void *buffe
     liberar_rangos_sticks(rangos);
 
     if (resultado == MEM_RESULT_OK) {
-        log_info(logger, "## PID: %d - Escritura - Dir. Física: %u - Tamaño: %u", 
+        log_info(logger, "## PID: %d - Escritura - Dir. Física: %u - Tamaño: %u",
             pid, dir_fisica, tamanio);
     } else {
         log_error(logger, "## PID: %d - Error en escritura - Dir. Física: %u", pid, dir_fisica);
@@ -1991,7 +2060,7 @@ void* atender_cliente(void *arg)
 		return NULL;
 	}
 
-	log_info(logger, "[DEBUG] Handshake recibido: %d (CPU=%d, SWAP=%d, SCHEDULER=%d, STICK=%d)", 
+	log_info(logger, "[DEBUG] Handshake recibido: %d (CPU=%d, SWAP=%d, SCHEDULER=%d, STICK=%d)",
 		operacion, OP_HANDSHAKE_CPU, OP_HANDSHAKE_SWAP, OP_HANDSHAKE_SCHEDULER, OP_HANDSHAKE_STICK);
 
 	switch (operacion) {
@@ -2008,7 +2077,7 @@ void* atender_cliente(void *arg)
 	case OP_HANDSHAKE_SWAP:
 		registrar_swap(socket_cliente);
 		log_info(logger, "## SWAP Conectado");
-		if (recibir_info_swap(socket_cliente) != 0) 
+		if (recibir_info_swap(socket_cliente) != 0)
 		{
 			close(socket_cliente);
 			pthread_mutex_lock(&mutex_swap);
@@ -2070,10 +2139,10 @@ void* atender_cliente(void *arg)
 			// se reciben todos los datos del proceso
 			int pid;
 			if (recv(socket_cliente, &pid, sizeof(int), 0) <= 0) break;
-			
+
 			int path_len;
 			if (recv(socket_cliente, &path_len, sizeof(int), 0) <= 0) break;
-			
+
 			char *path = malloc(path_len + 1);
 			if (recv(socket_cliente, path, path_len, 0) <= 0) {
 				free(path);
@@ -2083,22 +2152,41 @@ void* atender_cliente(void *arg)
 
 			crear_proceso(pid, path);
 			free(path);
-			
+
 			// manda confirmacion de proceso creado
 			int respuesta = 1;
 			send(socket_cliente, &respuesta, sizeof(int), 0);
+			break;
+		}
+		case OP_FINALIZE_PROCESS: {
+			int pid;
+
+			if (recv(socket_cliente,
+					 &pid,
+					 sizeof(int),
+					 MSG_WAITALL) <= 0) {
+				break;
+			}
+
+			int resultado = finalizar_proceso_memoria(pid);
+
+			send(socket_cliente,
+				 &resultado,
+				 sizeof(int),
+				 0);
+
 			break;
 		}
 		case OP_GET_INSTRUCTION: {
 			// se reciben los datos del proceso para obtener la instruccion
 			int pid;
 			if (recv(socket_cliente, &pid, sizeof(int), 0) <= 0) break;
-			
+
 			int pc;
 			if (recv(socket_cliente, &pc, sizeof(int), 0) <= 0) break;
-			
+
 			char *instruccion = obtener_instruccion(pid, pc);
-			
+
 			if (instruccion == NULL) {
 				// notifica que hubo un  error
 				int len = -1;
@@ -2389,7 +2477,7 @@ int main(int argc, char *argv[])
 	}
 
 	(void)close(socket_servidor);
-	
+
 	// hace la limpieza de memoria
 	for (int i = 0; i < list_size(procesos_lista); i++) {
 		t_proceso *proc = (t_proceso*)list_get(procesos_lista, i);
@@ -2400,7 +2488,7 @@ int main(int argc, char *argv[])
 		free(proc);
 	}
 	list_destroy(procesos_lista);
-	
+
 	log_destroy(logger);
 	logger = NULL;
 	config_destroy(config);
