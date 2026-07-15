@@ -33,6 +33,7 @@ static bool enviar_datos(const void* datos, size_t tamanio);
 static bool recibir_datos(void* destino, size_t tamanio);
 static bool recibir_int32(int32_t* valor);
 static bool enviar_int32(int32_t valor);
+static void abortar_sistema(const char* mensaje);
 static void procesar_comunicacion(void);
 static void procesar_sleep(void);
 static void procesar_stdout(void);
@@ -178,6 +179,7 @@ static bool recibir_datos(void* destino, size_t tamanio) {
     while (restante > 0) {
         ssize_t recibidos = recv(socket_kernel, cursor, restante, MSG_WAITALL);
         if (recibidos <= 0) {
+            abortar_sistema("Se perdió la conexión con el módulo. Abortando sistema...");
             return false;
         }
         cursor += recibidos;
@@ -186,7 +188,22 @@ static bool recibir_datos(void* destino, size_t tamanio) {
     return true;
 }
 
+static void abortar_sistema(const char* mensaje)
+{
+    if (logger != NULL) {
+        log_error(logger, "%s", mensaje);
+    } else {
+        fprintf(stderr, "[IO] %s\n", mensaje);
+    }
+    liberar_recursos();
+    exit(EXIT_FAILURE);
+}
+
 static bool recibir_int32(int32_t* valor) {
+    if (valor == NULL) {
+        abortar_sistema("Recibir int32 falló: puntero nulo");
+        return false;
+    }
     return recibir_datos(valor, sizeof(*valor));
 }
 
@@ -319,7 +336,8 @@ static void procesar_comunicacion(void) {
     while (true) {
         int32_t operacion;
         if (!recibir_int32(&operacion)) {
-            break;
+            abortar_sistema("Se perdió la conexión con el módulo. Abortando sistema...");
+            return;
         }
 
         switch (operacion) {

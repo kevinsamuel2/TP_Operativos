@@ -964,41 +964,28 @@ void eliminar_memory_stick_por_socket(int socket_stick)
 	pthread_mutex_unlock(&mutex_memoria);
 }
 
-void monitorear_desconexion_memory_stick(int socket_stick)
+static void* vigilar_memory_stick(void* socket_ptr)
 {
-	char buffer;
-
-	while (1) {
-		int bytes = recv(socket_stick, &buffer, sizeof(buffer), MSG_PEEK);
-
-		if (bytes == 0) {
-			log_error(logger, "Memory Stick desconectado. Memoria corrupta.");
-
-			eliminar_memory_stick_por_socket(socket_stick);
-			close(socket_stick);
-
-			avisar_scheduler(OP_MEMORY_CORRUPTED);
-
-			return;
-		}
-
-		if (bytes < 0) {
-			if (errno == EINTR) {
-				continue;
-			}
-
-			log_error(logger, "Error monitoreando Memory Stick. Memoria corrupta.");
-
-			eliminar_memory_stick_por_socket(socket_stick);
-			close(socket_stick);
-
-			avisar_scheduler(OP_MEMORY_CORRUPTED);
-
-			return;
-		}
-
-		usleep(100000);
+	if (socket_ptr == NULL) {
+		return NULL;
 	}
+
+	int socket_stick = *(int*)socket_ptr;
+	free(socket_ptr);
+
+	char buffer;
+	while (1) {
+		ssize_t bytes = recv(socket_stick, &buffer, sizeof(buffer), MSG_PEEK);
+
+		if (bytes <= 0) {
+			log_error(logger, "Memoria Corrupta / BSOD");
+			eliminar_memory_stick_por_socket(socket_stick);
+			close(socket_stick);
+			exit(EXIT_FAILURE);
+		}
+	}
+
+	return NULL;
 }
 
 int escribir_bloque_en_swap(int numero_bloque, void* datos)
@@ -2122,7 +2109,24 @@ void* atender_cliente(void *arg)
 		free(ip);
 		free(puerto);
 
-		monitorear_desconexion_memory_stick(socket_cliente);
+		int* watcher_fd = malloc(sizeof(int));
+		if (watcher_fd == NULL) {
+			log_error(logger, "No se pudo reservar memoria para el hilo vigía de Memory Stick");
+			close(socket_cliente);
+			eliminar_memory_stick_por_socket(socket_cliente);
+			return NULL;
+		}
+
+		*watcher_fd = socket_cliente;
+		pthread_t vigia;
+		if (pthread_create(&vigia, NULL, vigilar_memory_stick, watcher_fd) != 0) {
+			log_error(logger, "No se pudo crear el hilo vigía de Memory Stick");
+			free(watcher_fd);
+			close(socket_cliente);
+			eliminar_memory_stick_por_socket(socket_cliente);
+			return NULL;
+		}
+		pthread_detach(vigia);
 
 		return NULL;
 	}

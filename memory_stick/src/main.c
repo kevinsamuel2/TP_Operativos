@@ -57,8 +57,14 @@ void report_error(const char *mensaje)
 
 void manejador_senial(int sig)
 {
-    senial_recibida = sig;
-    debe_salir = 1;
+    if (logger != NULL) {
+        log_error(logger, "Atrapé Ctrl+C. Apagando...");
+    } else {
+        fprintf(stderr, "[STICK] Atrapé Ctrl+C. Apagando...\n");
+    }
+
+    liberar_recursos();
+    exit(EXIT_SUCCESS);
 }
 
 void configurar_manejadores_seniales(void)

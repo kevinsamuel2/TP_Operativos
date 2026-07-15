@@ -11,6 +11,7 @@ int socket_kernel_scheduler = -1;
 int socket_kernel_memory = -1;
 
 static int recibir_uint32(int socket, uint32_t* valor);
+static void abortar_sistema_cpu(const char* mensaje);
 static int recibir_contexto_de_memoria(uint32_t pid, t_registros_cpu* registros);
 static int actualizar_contexto_en_memoria(uint32_t pid, t_registros_cpu* registros);
 static int enviar_resultado_a_scheduler(int operacion, uint32_t pid, uint32_t pc);
@@ -323,13 +324,12 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
 
         if (recibidos <= 0)
         {
-            log_info(logger, "Conexion con Kernel Scheduler finalizada");
-            return;
+            abortar_sistema_cpu("Se perdió la conexión con el módulo. Abortando sistema...");
         }
 
         if (operacion == OP_CPU_INTERRUPT) {
-        log_info(logger, "Interrupción descartada: CPU no estaba ejecutando un proceso");
-        continue;
+            log_info(logger, "Interrupción descartada: CPU no estaba ejecutando un proceso");
+            continue;
         }
 
         if (operacion != OP_DISPATCH_PROCESS)
@@ -431,16 +431,29 @@ void esperar_procesos_del_scheduler(t_registros_cpu* registros)
     }
 }
 
+static void abortar_sistema_cpu(const char* mensaje)
+{
+    if (logger != NULL) {
+        log_error(logger, "%s", mensaje);
+    } else {
+        fprintf(stderr, "[CPU] %s\n", mensaje);
+    }
+    liberar_recursos_cpu();
+    exit(EXIT_FAILURE);
+}
+
 static int recibir_uint32(int socket, uint32_t* valor)
 {
     if (valor == NULL)
     {
+        abortar_sistema_cpu("Recibir uint32 falló: puntero nulo");
         return -1;
     }
 
     ssize_t recibidos = recv(socket, valor, sizeof(uint32_t), MSG_WAITALL);
     if (recibidos != sizeof(uint32_t))
     {
+        abortar_sistema_cpu("Se perdió la conexión con el módulo. Abortando sistema...");
         return -1;
     }
 

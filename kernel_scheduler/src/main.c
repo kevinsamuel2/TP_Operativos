@@ -105,6 +105,7 @@ static void iniciar_servidor(void);
 static void* manejar_cliente(void* arg);
 static void liberar_recursos(void);
 static void validar_argumentos(int argc, char* argv[]);
+static void abortar_sistema(const char* mensaje);
 static void inicializar_sistema(char* config_path, char* proceso_inicial);
 static void crear_procesos_iniciales(const char* spec);
 static bool solo_digitos(const char* s);
@@ -1445,22 +1446,21 @@ static void* manejar_cliente(void* arg) {
     int operacion;
     ssize_t bytes_recibidos = recv(socket_cliente, &operacion, sizeof(operacion), 0);
 
+    if (bytes_recibidos <= 0) {
+        abortar_sistema("Se perdió la conexión con el módulo. Abortando sistema...");
+        return NULL;
+    }
+
     if (bytes_recibidos == sizeof(operacion)) {
         if (operacion == OP_HANDSHAKE_CPU) {
             int id_cpu;
             bytes_recibidos = recv(socket_cliente, &id_cpu, sizeof(id_cpu), 0);
 
-            /*(if (bytes_recibidos == sizeof(id_cpu)) {
-                log_info(logger, "## CPU %u Conectada", (uint32_t)id_cpu);
-
-                pthread_mutex_lock(&mutex_socket_cpu);
-                socket_cpu_dispatch = socket_cliente;
-                pthread_mutex_unlock(&mutex_socket_cpu);
-
-                sem_post(&sem_cpu_conectada);
-
+            if (bytes_recibidos <= 0) {
+                abortar_sistema("Se perdió la conexión con el módulo. Abortando sistema...");
                 return NULL;
-            }*/
+            }
+
             if (bytes_recibidos == sizeof(id_cpu)) {
                 t_cpu_conectada* cpu = registrar_cpu(id_cpu, socket_cliente);
 
@@ -1492,17 +1492,23 @@ static void* manejar_cliente(void* arg) {
             if (bytes_recibidos == (ssize_t)sizeof(longitud_tipo) && longitud_tipo > 0) {
                 char* tipo_io = malloc((size_t)longitud_tipo + 1);
 
-                if (tipo_io != NULL &&
-                    recv(socket_cliente, tipo_io, (size_t)longitud_tipo, 0) == (ssize_t)longitud_tipo) {
-                    tipo_io[longitud_tipo] = '\0';
-                    log_info(logger, "## IO conectada (tipo=%s)", tipo_io);
-                    guardar_socket_io(tipo_io, socket_cliente);
-                    free(tipo_io);
+                if (tipo_io == NULL) {
+                    abortar_sistema("Error de memoria al reservar buffer de IO");
                     return NULL;
                 }
 
-                log_error(logger, "Error al recibir tipo de IO");
+                ssize_t recibidos_tipo = recv(socket_cliente, tipo_io, (size_t)longitud_tipo, 0);
+                if (recibidos_tipo <= 0) {
+                    free(tipo_io);
+                    abortar_sistema("Se perdió la conexión con el módulo. Abortando sistema...");
+                    return NULL;
+                }
+
+                tipo_io[longitud_tipo] = '\0';
+                log_info(logger, "## IO conectada (tipo=%s)", tipo_io);
+                guardar_socket_io(tipo_io, socket_cliente);
                 free(tipo_io);
+                return NULL;
             } else {
                 log_error(logger, "Handshake IO invalido");
             }
@@ -2522,13 +2528,28 @@ static bool enviar_int32_a_socket(int socket, int32_t valor) {
     return enviar_buffer_a_socket(socket, &valor, sizeof(valor));
 }
 
+static void abortar_sistema(const char* mensaje) {
+    if (logger != NULL) {
+        log_error(logger, "%s", mensaje);
+    } else {
+        fprintf(stderr, "[KERNEL_SCHEDULER] %s\n", mensaje);
+    }
+    liberar_recursos();
+    exit(EXIT_FAILURE);
+}
+
 static bool recibir_int32_de_socket(int socket, int32_t* valor) {
     if (valor == NULL) {
+        abortar_sistema("Recibir int32 falló: puntero nulo");
         return false;
     }
 
     ssize_t recibidos = recv(socket, valor, sizeof(int32_t), MSG_WAITALL);
-    return recibidos == sizeof(int32_t);
+    if (recibidos != sizeof(int32_t)) {
+        abortar_sistema("Se perdió la conexión con el módulo. Abortando sistema...");
+        return false;
+    }
+    return true;
 }
 
 static bool pcb_esta_en_cola_block_unlocked(t_pcb* pcb) {
