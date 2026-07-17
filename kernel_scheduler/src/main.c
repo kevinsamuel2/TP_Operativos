@@ -249,7 +249,7 @@ static bool solo_digitos(const char* s) {
 }
 
 static pthread_mutex_t mutex_proximo_pid = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t proximo_pid = 1;
+static uint32_t proximo_pid = 0; // Enunciado: el proceso inicial es el PID 0
 
 static void registrar_pid_inicial(uint32_t pid) {
     pthread_mutex_lock(&mutex_proximo_pid);
@@ -384,7 +384,8 @@ static void crear_procesos_iniciales(const char* spec) {
         return;
     }
 
-    uint32_t pid = 1;
+    // Consigna: el Path al Proceso Inicial es el PID 0 del sistema
+    uint32_t pid = 0;
 
     if (crear_proceso_en_memoria(pid, spec) != 0) {
         log_error(logger, "No se pudo crear el proceso inicial en Kernel Memory: %s", spec);
@@ -1828,6 +1829,8 @@ static int manejar_compactacion_scheduler(t_cpu_conectada* cpu_solicitante) {
 
     if (resultado == MEM_RESULT_OK) {
         log_info(logger, "## Fin de compactación");
+        // Tras compactar puede haber huecos contiguos para procesos en SUSP. READY
+        intentar_desuspender_procesos();
     } else {
         log_error(logger, "## Error durante compactación");
     }
