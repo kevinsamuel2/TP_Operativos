@@ -23,6 +23,7 @@ extern uint32_t memory_delay;
 extern char *ip_kernel_memory;
 extern char *puerto_kernel_memory;
 extern char *puerto_escucha;
+extern char *ip_memory_stick;
 extern volatile sig_atomic_t debe_salir;
 extern int servidor_fd;
 extern pthread_mutex_t mutex_kernel_memory;

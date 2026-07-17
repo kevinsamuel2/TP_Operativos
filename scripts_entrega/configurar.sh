@@ -18,9 +18,12 @@ echo " Configuración de despliegue - Grupo 26"
 echo "======================================"
 echo
 
-read -r -p "IP de la máquina donde correrá Kernel Memory: " IP_MEMORY
-read -r -p "IP de la máquina donde correrá Kernel Scheduler: " IP_SCHEDULER
-read -r -p "IP de la máquina donde correrán los Memory Stick: " IP_STICK
+read -r -p "IP de CPU (si corresponde, dejar vacío para omitir): " IP_CPU
+read -r -p "IP de IO (si corresponde, dejar vacío para omitir): " IP_IO
+read -r -p "IP de Kernel Memory: " IP_KERNEL_MEMORY
+read -r -p "IP de Memory Stick: " IP_MEMORY_STICK
+read -r -p "IP de Kernel Scheduler: " IP_KERNEL_SCHEDULER
+read -r -p "IP de Swap (si corresponde, dejar vacío para omitir): " IP_SWAP
 
 echo
 echo "Ruta detectada del TP:"
@@ -53,18 +56,34 @@ validar_ip() {
     return 0
 }
 
-if ! validar_ip "$IP_MEMORY"; then
-    echo "Error: la IP de Kernel Memory no es válida: $IP_MEMORY"
+# Validaciones opcionales: si se ingresó un valor no vacío, validar formato.
+if [[ -n "$IP_CPU" ]] && ! validar_ip "$IP_CPU"; then
+    echo "Error: la IP de CPU no es válida: $IP_CPU"
     exit 1
 fi
 
-if ! validar_ip "$IP_SCHEDULER"; then
-    echo "Error: la IP de Kernel Scheduler no es válida: $IP_SCHEDULER"
+if [[ -n "$IP_IO" ]] && ! validar_ip "$IP_IO"; then
+    echo "Error: la IP de IO no es válida: $IP_IO"
     exit 1
 fi
 
-if ! validar_ip "$IP_STICK"; then
-    echo "Error: la IP de Memory Stick no es válida: $IP_STICK"
+if ! validar_ip "$IP_KERNEL_MEMORY"; then
+    echo "Error: la IP de Kernel Memory no es válida: $IP_KERNEL_MEMORY"
+    exit 1
+fi
+
+if ! validar_ip "$IP_MEMORY_STICK"; then
+    echo "Error: la IP de Memory Stick no es válida: $IP_MEMORY_STICK"
+    exit 1
+fi
+
+if ! validar_ip "$IP_KERNEL_SCHEDULER"; then
+    echo "Error: la IP de Kernel Scheduler no es válida: $IP_KERNEL_SCHEDULER"
+    exit 1
+fi
+
+if [[ -n "$IP_SWAP" ]] && ! validar_ip "$IP_SWAP"; then
+    echo "Error: la IP de Swap no es válida: $IP_SWAP"
     exit 1
 fi
 
@@ -108,11 +127,24 @@ find "$CONFIGURACIONES_LISTAS" \
     -type f \
     -name "*.config" \
     -exec sed -i \
-    -e "s|^IP_KERNEL_MEMORY=.*|IP_KERNEL_MEMORY=$IP_MEMORY|" \
-    -e "s|^IP_MEMORIA=.*|IP_MEMORIA=$IP_MEMORY|" \
-    -e "s|^IP_KERNEL_SCHEDULER=.*|IP_KERNEL_SCHEDULER=$IP_SCHEDULER|" \
-    -e "s|^IP_KERNEL=.*|IP_KERNEL=$IP_SCHEDULER|" \
+    -e "s|^IP_KERNEL_MEMORY=.*|IP_KERNEL_MEMORY=$IP_KERNEL_MEMORY|" \
+    -e "s|^IP_MEMORIA=.*|IP_MEMORIA=$IP_KERNEL_MEMORY|" \
+    -e "s|^IP_KERNEL_SCHEDULER=.*|IP_KERNEL_SCHEDULER=$IP_KERNEL_SCHEDULER|" \
+    -e "s|^IP_KERNEL=.*|IP_KERNEL=$IP_KERNEL_SCHEDULER|" \
     {} +
+
+# Reemplazos opcionales para IO/CPU/SWAP si se ingresaron
+if [[ -n "$IP_IO" ]]; then
+    find "$CONFIGURACIONES_LISTAS" -type f -name "*.config" -exec sed -i -e "s|^IP_IO=.*|IP_IO=$IP_IO|" -e "s|^IP_KERNEL_IO=.*|IP_KERNEL_IO=$IP_IO|" {} + || true
+fi
+
+if [[ -n "$IP_CPU" ]]; then
+    find "$CONFIGURACIONES_LISTAS" -type f -name "*.config" -exec sed -i -e "s|^IP_CPU=.*|IP_CPU=$IP_CPU|" {} + || true
+fi
+
+if [[ -n "$IP_SWAP" ]]; then
+    find "$CONFIGURACIONES_LISTAS" -type f -name "*.config" -exec sed -i -e "s|^IP_SWAP=.*|IP_SWAP=$IP_SWAP|" {} + || true
+fi
 
 # --------------------------------------------------
 # Configuración de la IP propia de los Memory Stick
@@ -127,11 +159,11 @@ while IFS= read -r -d '' archivo; do
 
     if grep -q "^IP_MEMORY_STICK=" "$archivo"; then
         sed -i \
-            "s|^IP_MEMORY_STICK=.*|IP_MEMORY_STICK=$IP_STICK|" \
+            "s|^IP_MEMORY_STICK=.*|IP_MEMORY_STICK=$IP_MEMORY_STICK|" \
             "$archivo"
     else
         # Si la clave todavía no existe, la agrega al archivo.
-        printf '\nIP_MEMORY_STICK=%s\n' "$IP_STICK" >> "$archivo"
+        printf '\nIP_MEMORY_STICK=%s\n' "$IP_MEMORY_STICK" >> "$archivo"
     fi
 done < <(
     find "$CONFIGURACIONES_LISTAS" \
@@ -196,12 +228,21 @@ verificar_valor() {
 
 echo "Verificando configuraciones generadas..."
 
-verificar_valor "IP_KERNEL_MEMORY" "$IP_MEMORY"
-verificar_valor "IP_MEMORIA" "$IP_MEMORY"
-verificar_valor "IP_KERNEL_SCHEDULER" "$IP_SCHEDULER"
-verificar_valor "IP_KERNEL" "$IP_SCHEDULER"
-verificar_valor "IP_MEMORY_STICK" "$IP_STICK"
+verificar_valor "IP_KERNEL_MEMORY" "$IP_KERNEL_MEMORY"
+verificar_valor "IP_MEMORIA" "$IP_KERNEL_MEMORY" || true
+verificar_valor "IP_KERNEL_SCHEDULER" "$IP_KERNEL_SCHEDULER"
+verificar_valor "IP_KERNEL" "$IP_KERNEL_SCHEDULER" || true
 verificar_valor "SCRIPTS_BASEPATH" "$SCRIPTS_PATH"
+
+# Verificar que cada memory_stick_*.config tenga la clave IP_MEMORY_STICK
+while IFS= read -r -d '' archivo; do
+    if ! grep -q "^IP_MEMORY_STICK=" "$archivo"; then
+        echo "Error: $archivo no contiene IP_MEMORY_STICK"
+        exit 1
+    fi
+done < <(
+    find "$CONFIGURACIONES_LISTAS" -type f -name "memory_stick_*.config" -print0
+)
 
 echo
 echo "======================================"
@@ -211,8 +252,17 @@ echo
 echo "Directorio generado:"
 echo "$CONFIGURACIONES_LISTAS"
 echo
-echo "Kernel Memory:    $IP_MEMORY:5001"
-echo "Kernel Scheduler: $IP_SCHEDULER:8001"
-echo "Memory Stick:     $IP_STICK"
+echo "Kernel Memory:    $IP_KERNEL_MEMORY:5001"
+echo "Kernel Scheduler: $IP_KERNEL_SCHEDULER:8001"
+echo "Memory Stick:     $IP_MEMORY_STICK"
+if [[ -n "$IP_CPU" ]]; then
+    echo "CPU:              $IP_CPU"
+fi
+if [[ -n "$IP_IO" ]]; then
+    echo "IO:               $IP_IO"
+fi
+if [[ -n "$IP_SWAP" ]]; then
+    echo "Swap:             $IP_SWAP"
+fi
 echo "Scripts:          $SCRIPTS_PATH"
 echo

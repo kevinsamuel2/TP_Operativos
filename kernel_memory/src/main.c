@@ -296,8 +296,16 @@ static int enviar_info_memory_sticks(int socket_cliente)
 
 		send(socket_cliente, &stick->base_global, sizeof(uint32_t), 0);
 		send(socket_cliente, &stick->tamanio, sizeof(uint32_t), 0);
-		enviar_string_cliente(socket_cliente, stick->ip != NULL ? stick->ip : "127.0.0.1");
-		enviar_string_cliente(socket_cliente, stick->puerto != NULL ? stick->puerto : "0");
+		
+		// Validar que IP y puerto fueron configurados correctamente
+		if (stick->ip == NULL || stick->puerto == NULL) {
+			log_error(logger, "Memory Stick en índice %d tiene IP o puerto NULL. Posible error interno.", i);
+			close(socket_cliente);
+			return MEM_RESULT_ERROR;
+		}
+		
+		enviar_string_cliente(socket_cliente, stick->ip);
+		enviar_string_cliente(socket_cliente, stick->puerto);
 	}
 
 	pthread_mutex_unlock(&mutex_memoria);

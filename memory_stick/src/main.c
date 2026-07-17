@@ -30,6 +30,7 @@ uint32_t memory_delay = 0;
 char *ip_kernel_memory = NULL;
 char *puerto_kernel_memory = NULL;
 char *puerto_escucha = NULL;
+char *ip_memory_stick = NULL;
 pthread_mutex_t mutex_memoria = PTHREAD_MUTEX_INITIALIZER;
 volatile sig_atomic_t debe_salir = 0;
 int servidor_fd = -1;
@@ -93,14 +94,14 @@ void cargar_config(const char *config_path)
     }
 
     ip_kernel_memory = config_get_string_value(config, "IP_KERNEL_MEMORY");
+    ip_memory_stick = config_get_string_value(config, "IP_MEMORY_STICK");
     puerto_kernel_memory = config_get_string_value(config, "PUERTO_KERNEL_MEMORY");
     puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
     char *log_level_str = config_get_string_value(config, "LOG_LEVEL");
     char *delay_str = config_get_string_value(config, "MEMORY_DELAY");
-
     if (log_level_str == NULL || ip_kernel_memory == NULL || puerto_kernel_memory == NULL ||
-        puerto_escucha == NULL || delay_str == NULL) {
-        fprintf(stderr, "[STICK] Falta una clave obligatoria en la configuración. Requiere: LOG_LEVEL, MEMORY_DELAY, IP_KERNEL_MEMORY, PUERTO_KERNEL_MEMORY, PUERTO_ESCUCHA\n");
+        puerto_escucha == NULL || delay_str == NULL || ip_memory_stick == NULL) {
+        fprintf(stderr, "[STICK] Falta una clave obligatoria en la configuración. Requiere: LOG_LEVEL, MEMORY_DELAY, IP_KERNEL_MEMORY, PUERTO_KERNEL_MEMORY, PUERTO_ESCUCHA, IP_MEMORY_STICK\n");
         config_destroy(config);
         exit(EXIT_FAILURE);
     }
@@ -187,7 +188,7 @@ static int enviar_string_handshake(int socket, const char* texto)
 
 void enviar_handshake_kernel_memory(void)
 {
-    const char* ip_escucha = "127.0.0.1";
+    const char* ip_escucha = ip_memory_stick;
     uint32_t handshake = OP_HANDSHAKE_STICK;
 
     if (enviar_todo(socket_kernel_memory, &handshake, sizeof(handshake)) != 0 ||
