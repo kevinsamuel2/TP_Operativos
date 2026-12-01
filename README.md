@@ -1,3 +1,11 @@
+# Simulador de sistema operativo
+
+TP grupal de Sistemas Operativos (UTN FRBA), en C sobre Linux. Módulos que se comunican por sockets: CPU, Kernel Scheduler, Kernel Memory, Memory Stick, Swap e I/O.
+
+**Mi parte:** Kernel Scheduler e I/O.
+
+---
+
 # tp-scaffold
 
 Esta es una plantilla de proyecto diseñada para generar un TP de Sistemas
